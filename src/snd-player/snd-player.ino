@@ -100,8 +100,11 @@ uint8_t debounce(uint8_t debouncedState, uint8_t newInputs)
 
 char* rtrim(char* in)
 {
-	char* endPtr = in + strlen(in) - 1;
-	while (endPtr >= in && isspace(*endPtr))
+	size_t len = strlen(in);
+	if (0 == len)
+		return in;
+	char* endPtr = in + len - 1;
+	while (endPtr >= in && isspace((unsigned char)*endPtr))
 		*endPtr-- = 0;
 
 	return in;
@@ -111,7 +114,7 @@ char* ltrim(char* in)
 {
 	char* startPtr = in;
 	uint32_t bytesToMove = strlen(in);
-	while(isspace(*startPtr))
+	while(isspace((unsigned char)*startPtr))
 		startPtr++;
 	bytesToMove -= (startPtr - in);
 	memmove(in, startPtr, bytesToMove);
@@ -126,6 +129,9 @@ bool configKeyValueSplit(char* key, uint32_t keySz, char* value, uint32_t valueS
 	char* lineBufferPtr = NULL;
 	uint32_t bytesToCopy;
 
+	if ((0 == keySz) || (0 == valueSz))
+		return false;
+
 	separatorPtr = strchr(configLine, '=');
 	if (NULL == separatorPtr)
 		return false;
@@ -135,8 +141,8 @@ bool configKeyValueSplit(char* key, uint32_t keySz, char* value, uint32_t valueS
 
 	// Copy the part that's eligible to be a key into the line buffer
 	bytesToCopy = separatorPtr - configLine;
-	if (bytesToCopy > sizeof(lineBuffer)-1)
-		bytesToCopy = sizeof(lineBuffer);
+	if (bytesToCopy > sizeof(lineBuffer) - 1)
+		bytesToCopy = sizeof(lineBuffer) - 1;
 	memset(lineBuffer, 0, sizeof(lineBuffer));
 	strncpy(lineBuffer, configLine, bytesToCopy);
 
@@ -144,21 +150,21 @@ bool configKeyValueSplit(char* key, uint32_t keySz, char* value, uint32_t valueS
 	if (0 == strlen(lineBufferPtr) || '#' == lineBufferPtr[0])
 		return false;
 
-	strncpy(key, lineBufferPtr, keySz);
+	strncpy(key, lineBufferPtr, keySz - 1);
 
-//	bytesToCopy = strlen(separatorPtr+1);
-//	if (bytesToCopy > sizeof(lineBuffer)-1)
-//		bytesToCopy = sizeof(lineBuffer);
 	memset(lineBuffer, 0, sizeof(lineBuffer));
-	// Changed to sizeof(lineBuffer)-1 below instead of bytesToCopy due to -Werror=stringop-overflow and -Werror=stringop-truncation
-	strncpy(lineBuffer, separatorPtr+1, sizeof(lineBuffer)-1);
+	strncpy(lineBuffer, separatorPtr + 1, sizeof(lineBuffer) - 1);
+	// Strip any inline '#' comment from value
+	char* commentPtr = strchr(lineBuffer, '#');
+	if (NULL != commentPtr)
+		*commentPtr = 0;
 	lineBufferPtr = ltrim(rtrim(lineBuffer));
 	if (0 == strlen(lineBufferPtr))
 	{
 		memset(key, 0, keySz);
 		return false;
 	}
-	strncpy(value, lineBufferPtr, valueSz);
+	strncpy(value, lineBufferPtr, valueSz - 1);
 	return true;
 }
 
@@ -215,6 +221,9 @@ void setup()
 	esp_task_wdt_init(&twdt_config);
     	esp_task_wdt_add(NULL); //add current thread to WDT watch
 	esp_task_wdt_reset();
+
+	// Open NVS preferences namespace once at startup
+	preferences.begin("soundplayer", false);
 
 	timer = timerBegin(1000000);                  // 1MHz = 1us
 	timerAttachInterrupt(timer, &tickTimer);
@@ -509,19 +518,19 @@ void findWavFiles(File *rootDir, String dirName, std::vector<Sound *> *soundsVec
 // Continuous Mode: continuous.opt
 //    Shuffle after each WAV: shuffle.opt
 //    Level sensitive (end immediately): level.opt
-			if(0 == strcmp(fileName, "bme.opt"))
+			if(0 == strcasecmp(fileName, "bme.opt"))
 			{
 				config->mode = MODE_BME;
 			}
-			else if(0 == strcmp(fileName, "continuous.opt"))
+			else if(0 == strcasecmp(fileName, "continuous.opt"))
 			{
 				config->mode = MODE_CONTINUOUS;
 			}
-			else if(0 == strcmp(fileName, "shuffle.opt"))
+			else if(0 == strcasecmp(fileName, "shuffle.opt"))
 			{
 				config->shuffle = true;
 			}
-			else if(0 == strcmp(fileName, "level.opt"))
+			else if(0 == strcasecmp(fileName, "level.opt"))
 			{
 				config->level = true;
 			}
@@ -657,7 +666,7 @@ void loop()
 	uint32_t blinkCount = UINT32_MAX;  // Prevent blink on startup when at min/max volume
 	uint8_t inputStatus = 0;
 
-	unsigned long sdDetectTime = 0;
+	unsigned long sdDetectTime = millis();
 
 	uint32_t i, j;
 
@@ -733,7 +742,6 @@ void loop()
 	Serial.println(GIT_REV, HEX);
 
 	// Read NVM configuration
-	preferences.begin("soundplayer", false);
 	volumeStep = preferences.getUChar("volume", VOL_STEP_NOM);
 	audioSetVolumeStep(volumeStep);
 
@@ -999,7 +1007,7 @@ void loop()
 			if(0 == gpio_get_level(SDDET))
 			{
 				// Card inserted
-				if(millis() > sdDetectTime + 500)  //  Need 500ms of continuous insertion
+				if(millis() - sdDetectTime >= 500)  //  Need 500ms of continuous insertion
 				{
 					Serial.println("SD Card Inserted");
 					restart = true;
@@ -1078,14 +1086,14 @@ void loop()
 				ledHoldTime = 100;
 				break;
 		}
-		if(millis() > pressTime + ledHoldTime)
+		if(millis() - pressTime >= ledHoldTime)
 		{
 			gpio_set_level(LEDB, 0);
 		}
 
 		if( (0 == volumeStep) || (VOL_STEP_MAX == volumeStep) )
 		{
-			if((millis() > pressTime + 2*ledHoldTime) && (blinkCount < 4))
+			if((millis() - pressTime >= (unsigned long)(2 * ledHoldTime)) && (blinkCount < 4))
 			{
 				pressTime = millis();  // Trigger another blink
 				gpio_set_level(LEDB, 1);
@@ -1500,7 +1508,7 @@ void loop()
 		if(1 == gpio_get_level(SDDET))
 		{
 			// Card removed
-			if(millis() > sdDetectTime + 500)  //  Need 500ms of continuous removal
+			if(millis() - sdDetectTime >= 500)  //  Need 500ms of continuous removal
 			{
 				Serial.println("SD Card Removed");
 				restart = true;
