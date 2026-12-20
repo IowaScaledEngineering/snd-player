@@ -31,8 +31,8 @@ LICENSE:
 #define AUDIO_SAMPLE_RATE     SOUND_OUTPUT_SAMPLE_RATE
 
 // Per-channel playback control (channels 0..3 = event1..event4, 4 = ambient)
-bool audioChannelQueue(uint8_t ch, Sound *sound, bool seamlessPlay);
-void audioChannelQueueOverwrite(uint8_t ch, Sound *sound, bool seamlessPlay);
+bool audioChannelQueue(uint8_t ch, Sound *sound);
+void audioChannelQueueOverwrite(uint8_t ch, Sound *sound);
 void audioChannelClearQueue(uint8_t ch);
 bool audioChannelHasQueued(uint8_t ch);
 void audioChannelStop(uint8_t ch);

@@ -64,7 +64,6 @@ class Sound
 		size_t dataSize;
 		size_t byteCount;
 		uint32_t sourceSampleRate;
-		uint32_t sampleRate;
 		uint32_t phaseInc;
 		uint32_t phase;
 		int16_t s0;
@@ -78,7 +77,6 @@ class Sound
 		void configureSampleRate(uint32_t sr)
 		{
 			sourceSampleRate = sr;
-			sampleRate = SOUND_OUTPUT_SAMPLE_RATE;
 			if(SOUND_OUTPUT_SAMPLE_RATE == sr)
 			{
 				phaseInc = 65536UL;
@@ -128,16 +126,6 @@ class Sound
 		{
 			close();
 			open();
-		}
-		virtual size_t available(void)
-		{
-			if(finished)
-				return 0;
-			if(65536UL == phaseInc)
-				return sourceAvailable();
-			if(resamplerPrimed)
-				return 1;
-			return sourceAvailable();
 		}
 		virtual bool readSample(int16_t *outSample)
 		{
@@ -243,17 +231,7 @@ class Sound
 
 			return true;
 		}
-		virtual int16_t getNextSample(void)
-		{
-			int16_t sample = 0;
-			readSample(&sample);
-			return sample;
-		}
 		virtual void close(void) = 0;
-		uint32_t getSampleRate(void)
-		{
-			return sampleRate;
-		}
 		uint32_t getSourceSampleRate(void)
 		{
 			return sourceSampleRate;
@@ -269,7 +247,6 @@ class SdSound : public Sound
 	uint8_t *fileBuffer;
 	size_t fileBufferLength;  // might be less than actual buffer size
 	size_t fileBufferPosition;
-	int16_t sampleValue;
 
 	public:
 		SdSound(const char *fname, size_t numBytes, size_t offset, uint32_t sr, uint16_t ch = 1)
@@ -374,9 +351,9 @@ class SdSound : public Sound
 				size_t space = FILE_BUFFER_SIZE - bufAvail;
 				bytesToRead = (remainingInFile < space) ? remainingInFile : space;
 
-				gpio_set_level(AUX5, 1);  ///////////////////////////////////////////////////////////////////////////////////////////
+				gpio_set_level(AUX5, 1);  // AUX5 timing probe: SD read
 				bytesRead = wavFile.read(fileBuffer + bufAvail, bytesToRead);
-				gpio_set_level(AUX5, 0);  ///////////////////////////////////////////////////////////////////////////////////////////
+				gpio_set_level(AUX5, 0);
 				if(0 == bytesRead)
 				{
 					byteCount = dataSize;
@@ -389,6 +366,7 @@ class SdSound : public Sound
 
 			if(fileBufferAvailable() >= frameBytes)
 			{
+				int16_t sampleValue;
 				if(2 == channels)
 				{
 					int16_t left = *((int16_t *)(fileBuffer + fileBufferPosition));
@@ -687,9 +665,9 @@ class SdMp3Sound : public Sound
 			size_t remainingInFile = dataSize - byteCount;
 			size_t bytesToRead = (remainingInFile < targetRead) ? remainingInFile : targetRead;
 
-			gpio_set_level(AUX5, 1);  ///////////////////////////////////////////////////////////////////////////////////////////
+			gpio_set_level(AUX5, 1);  // AUX5 timing probe: SD read
 			size_t bytesRead = mp3File.read(fileBuffer + fileBufferLength, bytesToRead);
-			gpio_set_level(AUX5, 0);  ///////////////////////////////////////////////////////////////////////////////////////////
+			gpio_set_level(AUX5, 0);
 
 			if(0 == bytesRead)
 			{
@@ -746,9 +724,9 @@ class SdMp3Sound : public Sound
 
 			uint8_t *inPtr = fileBuffer + fileBufferPosition;
 			int bytesLeft = (int)fileBufferAvailable();
-			gpio_set_level(AUX4, 1);  ///////////////////////////////////////////////////////////////////////////////////////////
+			gpio_set_level(AUX4, 1);  // AUX4 timing probe: MP3 decodeFrame
 			int err = decodeFrame(mp3DecInfo, &inPtr, &bytesLeft, pcmBuffer);
-			gpio_set_level(AUX4, 0);  ///////////////////////////////////////////////////////////////////////////////////////////
+			gpio_set_level(AUX4, 0);
 
 			if(ERR_MP3_NONE == err)
 			{
@@ -957,19 +935,6 @@ class SdMp3Sound : public Sound
 			resetResampler();
 		}
 	protected:
-		size_t sourceAvailable(void)
-		{
-			if((maxOutputSamples > 0) && (samplesEmitted >= maxOutputSamples))
-				return 0;
-			size_t pcmAvailBytes = pcmSamplesAvailable() * 2;
-			size_t unreadFileBytes = (dataSize > byteCount) ? (dataSize - byteCount) : 0;
-			size_t inBufAvail = fileBufferAvailable();
-			if(pcmAvailBytes > 0)
-				return(pcmAvailBytes + inBufAvail + unreadFileBytes);
-			if(inBufAvail + unreadFileBytes >= 8)
-				return(inBufAvail + unreadFileBytes);
-			return 0;
-		}
 		bool getNextSourceSample(int16_t *sample)
 		{
 			if((maxOutputSamples > 0) && (samplesEmitted >= maxOutputSamples))
@@ -1047,60 +1012,5 @@ class SdMp3Sound : public Sound
 			pcmPosition = 0;
 			fileBufferLength = 0;
 			fileBufferPosition = 0;
-		}
-};
-
-class MemSound : public Sound
-{
-	const uint8_t *dataPtr;
-	uint8_t soundNum;
-	int16_t sampleValue;
-
-	public:
-		MemSound(uint8_t num, const uint8_t *sound, size_t numBytes, uint32_t sr)
-		{
-			soundNum = num;
-			dataPtr = sound;
-			dataSize = numBytes;
-			configureSampleRate(sr);
-		}
-		~MemSound()
-		{
-			// No need to free dataPtr since it is const
-		}
-		void open(void)
-		{
-			Serial.print("Open: Internal ");
-			Serial.println(soundNum);
-			byteCount = 0;
-			resetResampler();
-		}
-		void rewind(void)
-		{
-			Serial.print("Rewind: Internal ");
-			Serial.println(soundNum);
-			byteCount = 0;
-			resetResampler();
-		}
-	protected:
-		bool getNextSourceSample(int16_t *sample)
-		{
-			if(sourceAvailable() >= 2)
-			{
-				sampleValue = *((int16_t *)(dataPtr+byteCount));
-				byteCount += 2;
-				*sample = sampleValue;
-				return true;
-			}
-			else
-			{
-				*sample = 0;
-				return false;
-			}
-		}
-	public:
-		void close(void)
-		{
-			return;
 		}
 };

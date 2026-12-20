@@ -68,9 +68,9 @@ struct EventConfig {
 	int32_t endIndex;
 };
 
-struct WavData {
+struct AudioFileInfo {
 	uint32_t sampleRate;
-	uint32_t wavDataSize;
+	uint32_t dataSize;
 	size_t dataStartPosition;
 	uint16_t channels;
 	uint32_t mp3EncDelay;
@@ -231,7 +231,7 @@ void setup()
 }
 
 
-bool validateWavFile(File *wavFile, struct WavData *wavData)
+bool validateWavFile(File *wavFile, struct AudioFileInfo *audioInfo)
 {
 	const char *fileName;
 	size_t fileNameLength;
@@ -259,7 +259,7 @@ bool validateWavFile(File *wavFile, struct WavData *wavData)
 
 	wavFile->seek(wavFile->position() + 6);  // Seek to number of channels
 	wavFile->read((uint8_t*)&channels, 2);  // Read channels - WAV is little endian, only works if uC is also little endian
-	wavData->channels = channels;
+	audioInfo->channels = channels;
 
 	if((1 != channels) && (2 != channels))
 	{
@@ -269,7 +269,7 @@ bool validateWavFile(File *wavFile, struct WavData *wavData)
 	}
 
 	wavFile->read((uint8_t*)&sampleRate, 4);  // Read sample rate - WAV is little endian, only works if uC is also little endian
-	wavData->sampleRate = sampleRate;
+	audioInfo->sampleRate = sampleRate;
 
 	if(!Sound::isValidSampleRate(sampleRate))
 	{
@@ -296,14 +296,14 @@ bool validateWavFile(File *wavFile, struct WavData *wavData)
 	}
 
 	wavFile->read((uint8_t*)&wavDataSize, 4);	// Read data size - WAV is little endian, only works if uC is also little endian
-	wavData->wavDataSize = wavDataSize;
+	audioInfo->dataSize = wavDataSize;
 	// Actual data is now the current position
 	
-	wavData->dataStartPosition = wavFile->position();
+	audioInfo->dataStartPosition = wavFile->position();
 	return true;
 }
 
-bool validateMp3File(File *mp3File, struct WavData *mp3Data)
+bool validateMp3File(File *mp3File, struct AudioFileInfo *mp3Data)
 {
 	const char *fileName = mp3File->name();
 	size_t fileNameLength = strlen(fileName);
@@ -468,7 +468,7 @@ bool validateMp3File(File *mp3File, struct WavData *mp3Data)
 
 					mp3Data->sampleRate = sr;
 					mp3Data->dataStartPosition = candidatePos;
-					mp3Data->wavDataSize = endPos - candidatePos;
+					mp3Data->dataSize = endPos - candidatePos;
 					return true;
 				}
 			}
@@ -484,40 +484,36 @@ bool validateMp3File(File *mp3File, struct WavData *mp3Data)
 	return false;
 }
 
-void findWavFiles(File *rootDir, String dirName, std::vector<Sound *> *soundsVector, EventConfig *config)
+void scanSoundDirectory(File *rootDir, String dirName, std::vector<Sound *> *soundsVector, EventConfig *config)
 {
-	File wavFile;
-	WavData wavData;
+	File entry;
+	AudioFileInfo audioInfo;
 
 	while(true)
 	{
 		esp_task_wdt_reset();
-		wavFile = rootDir->openNextFile();
+		entry = rootDir->openNextFile();
 
-		if (!wavFile)
+		if (!entry)
 		{
 			break;	// No more files
 		}
-		if(wavFile.isDirectory())
+		if(entry.isDirectory())
 		{
 			Serial.print("	Skipping directory: ");
-			Serial.println(wavFile.name());
+			Serial.println(entry.name());
 		}
 		else
 		{
-			const char *fileName = wavFile.name();
+			const char *fileName = entry.name();
 			if('/' == fileName[0])
 				fileName++;
 			size_t fileNameLength = strlen(fileName);
 			const char *extension = (fileNameLength >= 5) ? &fileName[fileNameLength - 4] : "";
 
-// One Shot Mode: No option file
-//
-// Beginning-Middle-End Mode: bme.opt
-//
-// Continuous Mode: continuous.opt
-//    Shuffle after each WAV: shuffle.opt
-//    Level sensitive (end immediately): level.opt
+			// One Shot Mode: No option file
+			// Beginning-Middle-End Mode: bme.opt
+			// Continuous Mode: continuous.opt (optional: shuffle.opt, level.opt)
 			if(0 == strcasecmp(fileName, "bme.opt"))
 			{
 				config->mode = MODE_BME;
@@ -536,19 +532,18 @@ void findWavFiles(File *rootDir, String dirName, std::vector<Sound *> *soundsVec
 			}
 			else if(0 == strcasecmp(extension, ".wav"))
 			{
-				if(validateWavFile(&wavFile, &wavData))
+				if(validateWavFile(&entry, &audioInfo))
 				{
-					// If we got here, then it looks like a valid wav file
 					String fullFileName = dirName + fileName;
 
 					Serial.print("+ Adding ");
 					Serial.print(fullFileName);
 					Serial.print(" (");
-					Serial.print(wavData.sampleRate);
+					Serial.print(audioInfo.sampleRate);
 					Serial.print(",");
-					Serial.print(wavData.wavDataSize);
+					Serial.print(audioInfo.dataSize);
 					Serial.print(",");
-					Serial.print(wavData.dataStartPosition);
+					Serial.print(audioInfo.dataStartPosition);
 					Serial.print(")");
 
 					if(!strcasecmp(fileName, "begin.wav"))
@@ -564,24 +559,23 @@ void findWavFiles(File *rootDir, String dirName, std::vector<Sound *> *soundsVec
 
 					Serial.println("");
 
-					soundsVector->push_back(new SdSound(fullFileName.c_str(), wavData.wavDataSize, wavData.dataStartPosition, wavData.sampleRate, wavData.channels));
+					soundsVector->push_back(new SdSound(fullFileName.c_str(), audioInfo.dataSize, audioInfo.dataStartPosition, audioInfo.sampleRate, audioInfo.channels));
 				}
 			}
 			else if(0 == strcasecmp(extension, ".mp3"))
 			{
-				if(validateMp3File(&wavFile, &wavData))
+				if(validateMp3File(&entry, &audioInfo))
 				{
-					// If we got here, then it looks like a valid mp3 file
 					String fullFileName = dirName + fileName;
 
 					Serial.print("+ Adding ");
 					Serial.print(fullFileName);
 					Serial.print(" (");
-					Serial.print(wavData.sampleRate);
+					Serial.print(audioInfo.sampleRate);
 					Serial.print(",");
-					Serial.print(wavData.wavDataSize);
+					Serial.print(audioInfo.dataSize);
 					Serial.print(",");
-					Serial.print(wavData.dataStartPosition);
+					Serial.print(audioInfo.dataStartPosition);
 					Serial.print(")");
 
 					if(!strcasecmp(fileName, "begin.mp3"))
@@ -595,21 +589,21 @@ void findWavFiles(File *rootDir, String dirName, std::vector<Sound *> *soundsVec
 						Serial.print(" - BME END");
 					}
 
-					if(wavData.mp3TotalFrames > 0)
+					if(audioInfo.mp3TotalFrames > 0)
 					{
 						Serial.print(" [gapless d=");
-						Serial.print(wavData.mp3EncDelay);
+						Serial.print(audioInfo.mp3EncDelay);
 						Serial.print(" p=");
-						Serial.print(wavData.mp3EncPadding);
+						Serial.print(audioInfo.mp3EncPadding);
 						Serial.print(" f=");
-						Serial.print(wavData.mp3TotalFrames);
+						Serial.print(audioInfo.mp3TotalFrames);
 						Serial.print("]");
 					}
 
 					Serial.println("");
 
-					soundsVector->push_back(new SdMp3Sound(fullFileName.c_str(), wavData.wavDataSize, wavData.dataStartPosition, wavData.sampleRate,
-					                                       wavData.mp3EncDelay, wavData.mp3EncPadding, wavData.mp3TotalFrames, wavData.mp3SamplesPerFrame));
+					soundsVector->push_back(new SdMp3Sound(fullFileName.c_str(), audioInfo.dataSize, audioInfo.dataStartPosition, audioInfo.sampleRate,
+					                                       audioInfo.mp3EncDelay, audioInfo.mp3EncPadding, audioInfo.mp3TotalFrames, audioInfo.mp3SamplesPerFrame));
 				}
 			}
 			else if(fileNameLength >= 5)
@@ -618,7 +612,7 @@ void findWavFiles(File *rootDir, String dirName, std::vector<Sound *> *soundsVec
 				Serial.println(fileName);
 			}
 		}
-		wavFile.close();
+		entry.close();
 	}
 }
 
@@ -849,7 +843,7 @@ void loop()
 			if(rootDir.isDirectory())
 			{
 				Serial.println("\nFound ambient directory");
-				findWavFiles(&rootDir, "ambient/", &ambientSounds, &ambientConfig);
+				scanSoundDirectory(&rootDir, "ambient/", &ambientSounds, &ambientConfig);
 				if(ambientSounds.size() > 0)
 				{
 					hasAmbient = true;
@@ -870,7 +864,7 @@ void loop()
 			{
 				if(rootDir.isDirectory())
 				{
-					findWavFiles(&rootDir, directoryName, &eventSounds[i], &eventConfig[i]);
+					scanSoundDirectory(&rootDir, directoryName, &eventSounds[i], &eventConfig[i]);
 				}
 				rootDir.close();
 			}
@@ -887,7 +881,7 @@ void loop()
 				if(rootDir.isDirectory())
 				{
 					Serial.println("\nNo sounds in ambient/event folders; scanning root directory as ambient");
-					findWavFiles(&rootDir, "", &ambientSounds, &ambientConfig);
+					scanSoundDirectory(&rootDir, "", &ambientSounds, &ambientConfig);
 					if(ambientSounds.size() > 0)
 					{
 						hasAmbient = true;
@@ -1229,7 +1223,7 @@ void loop()
 						}
 						Serial.print("Ambient Queueing... ");
 						Serial.println(ambSampleNum);
-						audioChannelQueue(AUDIO_CHANNEL_AMBIENT, ambientSounds[ambSampleNum], (0 == silenceDecisecsMax));
+						audioChannelQueue(AUDIO_CHANNEL_AMBIENT, ambientSounds[ambSampleNum]);
 						ambientLastSampleNum = ambSampleNum;
 						ambientState = AMB_PLAY;
 					}
@@ -1266,7 +1260,7 @@ void loop()
 							}
 							Serial.print("Ambient Queueing... ");
 							Serial.println(ambSampleNum);
-							audioChannelQueue(AUDIO_CHANNEL_AMBIENT, ambientSounds[ambSampleNum], true);
+							audioChannelQueue(AUDIO_CHANNEL_AMBIENT, ambientSounds[ambSampleNum]);
 							ambientLastSampleNum = ambSampleNum;
 						}
 					}
@@ -1325,7 +1319,7 @@ void loop()
 								evt[ch].sampleNum = random(0, eventSounds[ch].size());
 								Serial.print("Queueing... ");
 								Serial.println(evt[ch].sampleNum);
-								audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum], false);
+								audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
 								evt[ch].state = EVT_WAIT_FOR_END;
 							}
 							else if(MODE_CONTINUOUS == eventConfig[ch].mode)
@@ -1373,7 +1367,7 @@ void loop()
 						Serial.print(ch + 1);
 						Serial.print(" Queueing... ");
 						Serial.println(evt[ch].sampleNum);
-						audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum], true);
+						audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
 						evt[ch].lastSampleNum = evt[ch].sampleNum;
 						evt[ch].state = EVT_CONTINUOUS_WAIT;
 						break;
@@ -1383,7 +1377,7 @@ void loop()
 						Serial.print(ch + 1);
 						Serial.print(" Re-Queueing... ");
 						Serial.println(evt[ch].sampleNum);
-						audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum], true);
+						audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
 						evt[ch].state = EVT_CONTINUOUS_WAIT;
 						break;
 
@@ -1437,7 +1431,7 @@ void loop()
 						// Queue begin file if one exists
 						if(eventConfig[ch].beginIndex >= 0)
 						{
-							audioChannelQueue(ch, eventSounds[ch][eventConfig[ch].beginIndex], true);
+							audioChannelQueue(ch, eventSounds[ch][eventConfig[ch].beginIndex]);
 						}
 						evt[ch].state = EVT_BME_WAIT1;
 						break;
@@ -1458,7 +1452,7 @@ void loop()
 						if(middleIdx >= 0)
 						{
 							evt[ch].sampleNum = (uint32_t)middleIdx;
-							audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum], true);
+							audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
 						}
 						evt[ch].state = EVT_BME_WAIT2;
 						break;
@@ -1475,7 +1469,7 @@ void loop()
 							if(middleIdx >= 0)
 							{
 								evt[ch].sampleNum = (uint32_t)middleIdx;
-								audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum], true);
+								audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
 							}
 						}
 						break;
@@ -1484,7 +1478,7 @@ void loop()
 						// Queue end file if it exists, overwriting any queued middle sound immediately
 						if(eventConfig[ch].endIndex >= 0)
 						{
-							audioChannelQueueOverwrite(ch, eventSounds[ch][eventConfig[ch].endIndex], true);
+							audioChannelQueueOverwrite(ch, eventSounds[ch][eventConfig[ch].endIndex]);
 						}
 						else
 						{
@@ -1504,7 +1498,7 @@ void loop()
 			}
 		}
 
-		gpio_set_level(AUX1, 1);  ///////////////////////////////////////////////////////////////////////////////////////////
+		gpio_set_level(AUX1, 1);  // AUX1 timing probe: SD detect check
 		if(1 == gpio_get_level(SDDET))
 		{
 			// Card removed
@@ -1518,7 +1512,7 @@ void loop()
 		{
 			sdDetectTime = millis();
 		}
-		gpio_set_level(AUX1, 0);  ///////////////////////////////////////////////////////////////////////////////////////////
+		gpio_set_level(AUX1, 0);
 
 
 		if(restart)

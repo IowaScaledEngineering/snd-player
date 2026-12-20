@@ -63,11 +63,9 @@ struct AudioChannel
 {
 	// Owned exclusively by audioPump while open
 	Sound *activeSound;
-	bool activeSeamless;
 
 	// Shared between main loop and audioPump (protected by mixerMux)
 	Sound *queuedSound;
-	bool queuedSeamless;
 	bool hasQueued;
 	bool stopRequested;
 	bool isPlaying;
@@ -230,7 +228,7 @@ static void renderLimitedBlock(const int32_t *inBuf, int32_t inPeak, int32_t nex
 }
 
 
-bool audioChannelQueue(uint8_t ch, Sound *sound, bool seamlessPlay)
+bool audioChannelQueue(uint8_t ch, Sound *sound)
 {
 	if((ch >= AUDIO_MAX_CHANNELS) || (NULL == sound))
 		return false;
@@ -240,7 +238,6 @@ bool audioChannelQueue(uint8_t ch, Sound *sound, bool seamlessPlay)
 	if(!channels[ch].hasQueued)
 	{
 		channels[ch].queuedSound = sound;
-		channels[ch].queuedSeamless = seamlessPlay;
 		channels[ch].hasQueued = true;
 		channels[ch].stopRequested = false;
 		queued = true;
@@ -250,14 +247,13 @@ bool audioChannelQueue(uint8_t ch, Sound *sound, bool seamlessPlay)
 }
 
 
-void audioChannelQueueOverwrite(uint8_t ch, Sound *sound, bool seamlessPlay)
+void audioChannelQueueOverwrite(uint8_t ch, Sound *sound)
 {
 	if((ch >= AUDIO_MAX_CHANNELS) || (NULL == sound))
 		return;
 
 	taskENTER_CRITICAL(&mixerMux);
 	channels[ch].queuedSound = sound;
-	channels[ch].queuedSeamless = seamlessPlay;
 	channels[ch].hasQueued = true;
 	channels[ch].stopRequested = false;
 	taskEXIT_CRITICAL(&mixerMux);
@@ -476,7 +472,6 @@ static bool serviceChannels(void)
 	{
 		bool doStop = false;
 		Sound *nextSound = NULL;
-		bool nextSeamless = false;
 
 		taskENTER_CRITICAL(&mixerMux);
 		if(channels[ch].stopRequested)
@@ -487,7 +482,6 @@ static bool serviceChannels(void)
 		else if((NULL == channels[ch].activeSound) && channels[ch].hasQueued)
 		{
 			nextSound = channels[ch].queuedSound;
-			nextSeamless = channels[ch].queuedSeamless;
 			channels[ch].queuedSound = NULL;
 			channels[ch].hasQueued = false;
 			channels[ch].isPlaying = true;
@@ -523,7 +517,6 @@ static bool serviceChannels(void)
 			}
 			nextSound->open();
 			channels[ch].activeSound = nextSound;
-			channels[ch].activeSeamless = nextSeamless;
 		}
 
 		if(NULL != channels[ch].activeSound)
@@ -643,7 +636,7 @@ static void audioPump(void *args)
 					chGain[ch] = effectiveChannelGain(ch);
 				}
 
-				gpio_set_level(AUX2, 1);  ///////////////////////////////////////////////////////////////////////////////////////////
+				gpio_set_level(AUX2, 1);  // AUX2 timing probe: mix/decode block
 				unsigned long blockStart = millis();
 				int32_t currPeak = 0;
 
@@ -662,12 +655,10 @@ static void audioPump(void *args)
 						{
 							// Current sound reached EOF; check for queued next sound (seamless loop/transition)
 							Sound *nextSound = NULL;
-							bool nextSeamless = false;
 							taskENTER_CRITICAL(&mixerMux);
 							if(channels[ch].hasQueued && !channels[ch].stopRequested)
 							{
 								nextSound = channels[ch].queuedSound;
-								nextSeamless = channels[ch].queuedSeamless;
 								channels[ch].queuedSound = NULL;
 								channels[ch].hasQueued = false;
 							}
@@ -706,7 +697,6 @@ static void audioPump(void *args)
 									nextSound->open();
 									channels[ch].activeSound = nextSound;
 								}
-								channels[ch].activeSeamless = nextSeamless;
 								chGain[ch] = effectiveChannelGain(ch);
 
 								if(!channels[ch].activeSound->readSample(&sample))
@@ -794,7 +784,7 @@ static void audioPump(void *args)
 				{
 					Serial.printf("[AUD] slow block: %lu ms\n", blockElapsed);
 				}
-				gpio_set_level(AUX2, 0);  ///////////////////////////////////////////////////////////////////////////////////////////
+				gpio_set_level(AUX2, 0);
 
 				if(!hasPrevBlock)
 				{
@@ -815,11 +805,11 @@ static void audioPump(void *args)
 				currBuf = tmp;
 				prevPeak = currPeak;
 
-				gpio_set_level(AUX3, 1);  ///////////////////////////////////////////////////////////////////////////////////////////
+				gpio_set_level(AUX3, 1);  // AUX3 timing probe: I2S write
 				unsigned long writeStart = millis();
 				i2s_channel_write(i2s_tx_handle, mixOutBuf, sizeof(mixOutBuf), &bytesWritten, portMAX_DELAY);
 				unsigned long writeElapsed = millis() - writeStart;
-				gpio_set_level(AUX3, 0);  ///////////////////////////////////////////////////////////////////////////////////////////
+				gpio_set_level(AUX3, 0);
 
 				// Watchdog safety net on single-core ESP32-S2: if sustained underrun causes
 				// i2s_channel_write to stop blocking, yield briefly so loop() & IDLE run
@@ -904,19 +894,13 @@ void audioInit(void)
 	for(uint8_t ch = 0; ch < AUDIO_MAX_CHANNELS; ch++)
 	{
 		channels[ch].activeSound = NULL;
-		channels[ch].activeSeamless = false;
 		channels[ch].queuedSound = NULL;
-		channels[ch].queuedSeamless = false;
 		channels[ch].hasQueued = false;
 		channels[ch].stopRequested = false;
 		channels[ch].isPlaying = false;
 		channels[ch].unmute = true;
 		channels[ch].gain = CHANNEL_GAIN_MAX;
 		// Preserve levelPct configured from config.txt before audioInit()
-		if(0 == channels[ch].levelPct)
-		{
-			// Note: levelPct is initialized in snd-player.ino before reading config.txt
-		}
 	}
 
 	ambTailPos = 0;
