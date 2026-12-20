@@ -20,48 +20,43 @@ LICENSE:
 *************************************************************************/
 
 /*
-                 Source Sample Rate (WAV / MP3) │                Upsample Factor                 │             Playback Sample Rate (I2S Output)
-  ────────────────────────────────────────────────┼────────────────────────────────────────────────┼───────────────────────────────────────────────
-                                         8,000 Hz │                   1 × (none)                   │                                      8,000 Hz
-                                        11,025 Hz │                      4 ×                       │                                     44,100 Hz
-                                        12,000 Hz │                      4 ×                       │                                     48,000 Hz
-                                        16,000 Hz │                   1 × (none)                   │                                     16,000 Hz
-                                        22,050 Hz │                      2 ×                       │                                     44,100 Hz
-                                        24,000 Hz │                      2 ×                       │                                     48,000 Hz
-                                        32,000 Hz │                   1 × (none)                   │                                     32,000 Hz
-                                        44,100 Hz │                   1 × (none)                   │                                     44,100 Hz
-                                        48,000 Hz │                   1 × (none)                   │                                     48,000 Hz
+  Polyphonic Fixed-Rate Resampling (Output Rate: 44,100 Hz)
 
-  Any file with a sample rate not in the left column is rejected during validation.
+  All valid source sample rates (8,000 / 11,025 / 12,000 / 16,000 / 22,050 /
+  24,000 / 32,000 / 44,100 / 48,000 Hz) are resampled on the fly to the common
+  mixer output rate (SOUND_OUTPUT_SAMPLE_RATE = 44,100 Hz) using a 16.16
+  fixed-point phase accumulator with 4-point Catmull-Rom cubic interpolation.
 
-  It performs linear interpolation between consecutive source samples (prevSample and currSample) in Sound::getNextSample()
-  (src/snd-player/sound.h:100-139):
-
-                             (currSample - prevSample) × k
-    output[k] = prevSample + ─────────────────────────────,   k ∈ {0, …, upsampleFactor - 1}
-                                    upsampleFactor
-
-  For example, if two consecutive source samples are 100 and 500:
-
-  • 2 × upsampling outputs: 100, 300, 500
-  • 4 × upsampling outputs: 100, 200, 300, 400, 500
-
-  Only on the very last sample of the file (where there is no following sample to interpolate toward) does it hold the final sample value across
-  the remaining steps.
-
+  - 44,100 Hz takes a direct 1:1 bypass path (no interpolation overhead).
+  - All other rates use 4-point Catmull-Rom cubic interpolation in fast
+    overflow-safe integer arithmetic so any combination of sample rates can
+    play and mix simultaneously with low aliasing and no I2S reconfiguration.
 */
 
 #pragma once
 
-#include <SD.h>
+#include <FS.h>
+#include "esp_heap_caps.h"
+#include "sd_compat.h"
 
 extern "C" {
 #include "mp3common.h"
 }
 
-#define FILE_BUFFER_SIZE     2048
-#define MP3_FILE_BUFFER_SIZE 4096
-#define MP3_MAX_PCM_SAMPLES  (MAX_NGRAN * MAX_NSAMP * MAX_NCHAN)
+#define SOUND_OUTPUT_SAMPLE_RATE 44100
+#define FILE_BUFFER_SIZE         4096
+#define MP3_FILE_BUFFER_SIZE     4096
+#define MP3_MAX_PCM_SAMPLES      (MAX_NGRAN * MAX_NSAMP * MAX_NCHAN)
+
+static inline void *soundAllocFast(size_t bytes)
+{
+	void *ptr = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	if(NULL == ptr)
+	{
+		ptr = malloc(bytes);
+	}
+	return ptr;
+}
 
 class Sound
 {
@@ -70,39 +65,41 @@ class Sound
 		size_t byteCount;
 		uint32_t sourceSampleRate;
 		uint32_t sampleRate;
-		uint8_t upsampleFactor;
-		uint8_t upsampleStep;
-		int16_t prevSample;
-		int16_t currSample;
-		bool hasCurrSample;
+		uint32_t phaseInc;
+		uint32_t phase;
+		int16_t s0;
+		int16_t s1;
+		int16_t s2;
+		int16_t s3;
+		uint8_t bufferedAhead;
+		bool resamplerPrimed;
+		bool finished;
 
 		void configureSampleRate(uint32_t sr)
 		{
 			sourceSampleRate = sr;
-			switch(sr)
+			sampleRate = SOUND_OUTPUT_SAMPLE_RATE;
+			if(SOUND_OUTPUT_SAMPLE_RATE == sr)
 			{
-				case 11025:
-				case 12000:
-					upsampleFactor = 4;
-					break;
-				case 22050:
-				case 24000:
-					upsampleFactor = 2;
-					break;
-				default:
-					upsampleFactor = 1;
-					break;
+				phaseInc = 65536UL;
 			}
-			sampleRate = sr * upsampleFactor;
-			resetUpsampler();
+			else
+			{
+				phaseInc = (uint32_t)((((uint64_t)sr << 16) + (SOUND_OUTPUT_SAMPLE_RATE / 2)) / SOUND_OUTPUT_SAMPLE_RATE);
+			}
+			resetResampler();
 		}
 
-		void resetUpsampler(void)
+		void resetResampler(void)
 		{
-			upsampleStep = upsampleFactor;
-			prevSample = 0;
-			currSample = 0;
-			hasCurrSample = false;
+			phase = 0;
+			s0 = 0;
+			s1 = 0;
+			s2 = 0;
+			s3 = 0;
+			bufferedAhead = 0;
+			resamplerPrimed = false;
+			finished = false;
 		}
 
 		virtual size_t sourceAvailable(void)
@@ -127,59 +124,139 @@ class Sound
 		{
 		}
 		virtual void open(void) = 0;
+		virtual void rewind(void)
+		{
+			close();
+			open();
+		}
 		virtual size_t available(void)
 		{
-			if(1 == upsampleFactor)
+			if(finished)
+				return 0;
+			if(65536UL == phaseInc)
 				return sourceAvailable();
-			if((upsampleStep < upsampleFactor) || hasCurrSample)
+			if(resamplerPrimed)
 				return 1;
 			return sourceAvailable();
+		}
+		virtual bool readSample(int16_t *outSample)
+		{
+			if(finished)
+			{
+				*outSample = 0;
+				return false;
+			}
+
+			if(65536UL == phaseInc)
+			{
+				if(getNextSourceSample(outSample))
+				{
+					return true;
+				}
+				finished = true;
+				*outSample = 0;
+				return false;
+			}
+
+			if(!resamplerPrimed)
+			{
+				if(!getNextSourceSample(&s1))
+				{
+					finished = true;
+					*outSample = 0;
+					return false;
+				}
+				s0 = s1;
+				if(getNextSourceSample(&s2))
+				{
+					bufferedAhead = 1;
+					if(getNextSourceSample(&s3))
+					{
+						bufferedAhead = 2;
+					}
+					else
+					{
+						s3 = s2;
+					}
+				}
+				else
+				{
+					s2 = s1;
+					s3 = s1;
+					bufferedAhead = 0;
+				}
+				phase = 0;
+				resamplerPrimed = true;
+			}
+
+			// 4-point Catmull-Rom cubic interpolation in overflow-safe Q11 integer math
+			int32_t t = (int32_t)(phase >> 5);  // 0..2047 (Q11)
+			int32_t p0 = s0;
+			int32_t p1 = s1;
+			int32_t p2 = s2;
+			int32_t p3 = s3;
+			int32_t a0 = p1 << 1;
+			int32_t a1 = p2 - p0;
+			int32_t a2 = (p0 << 1) - 5 * p1 + (p2 << 2) - p3;
+			int32_t a3 = 3 * (p1 - p2) + (p3 - p0);
+			int32_t v = ((a3 * t) >> 11) + a2;
+			v = ((v * t) >> 11) + a1;
+			v = ((v * t) >> 11) + a0;
+			int32_t out = (v + 1) >> 1;
+			if(out > 32767)
+				out = 32767;
+			else if(out < -32768)
+				out = -32768;
+			*outSample = (int16_t)out;
+
+			// Advance phase to the next output sample position
+			phase += phaseInc;
+			while(phase >= 65536UL)
+			{
+				phase -= 65536UL;
+				if(0 == bufferedAhead)
+				{
+					finished = true;
+					break;
+				}
+				s0 = s1;
+				s1 = s2;
+				s2 = s3;
+				bufferedAhead--;
+				if(1 == bufferedAhead)
+				{
+					if(getNextSourceSample(&s3))
+					{
+						bufferedAhead = 2;
+					}
+					else
+					{
+						s3 = s2;
+					}
+				}
+				else
+				{
+					s2 = s1;
+					s3 = s1;
+				}
+			}
+
+			return true;
 		}
 		virtual int16_t getNextSample(void)
 		{
 			int16_t sample = 0;
-			if(1 == upsampleFactor)
-			{
-				getNextSourceSample(&sample);
-				return sample;
-			}
-
-			if(upsampleStep >= upsampleFactor)
-			{
-				if(!hasCurrSample)
-				{
-					if(!getNextSourceSample(&prevSample))
-						return 0;
-				}
-				else
-				{
-					prevSample = currSample;
-				}
-
-				if(getNextSourceSample(&currSample))
-				{
-					hasCurrSample = true;
-				}
-				else
-				{
-					currSample = prevSample;
-					hasCurrSample = false;
-				}
-				upsampleStep = 1;
-				return prevSample;
-			}
-			else
-			{
-				int32_t diff = (int32_t)currSample - (int32_t)prevSample;
-				sample = (int16_t)((int32_t)prevSample + (diff * (int32_t)upsampleStep) / (int32_t)upsampleFactor);
-				upsampleStep++;
-				return sample;
-			}
+			readSample(&sample);
+			return sample;
 		}
 		virtual void close(void) = 0;
 		uint32_t getSampleRate(void)
 		{
 			return sampleRate;
+		}
+		uint32_t getSourceSampleRate(void)
+		{
+			return sourceSampleRate;
 		}
 };
 
@@ -189,7 +266,7 @@ class SdSound : public Sound
 	size_t dataOffset;
 	uint16_t channels;
 	File wavFile;
-	uint8_t fileBuffer[FILE_BUFFER_SIZE];
+	uint8_t *fileBuffer;
 	size_t fileBufferLength;  // might be less than actual buffer size
 	size_t fileBufferPosition;
 	int16_t sampleValue;
@@ -201,22 +278,59 @@ class SdSound : public Sound
 			dataOffset = offset;
 			dataSize = numBytes;
 			channels = ch;
+			fileBuffer = NULL;
+			fileBufferLength = 0;
+			fileBufferPosition = 0;
+			byteCount = 0;
 			configureSampleRate(sr);
 		}
 		~SdSound()
 		{
+			close();
 			free(fileName);
 		}
 		void open(void)
 		{
-			wavFile = SD.open(String("/") + fileName);
+			close();
+			wavFile = sdFS().open(String("/") + fileName);
+			fileBuffer = (uint8_t *)soundAllocFast(FILE_BUFFER_SIZE);
+			if(!wavFile || (NULL == fileBuffer))
+			{
+				Serial.print("! Failed to open WAV: ");
+				Serial.println(fileName);
+				close();
+				byteCount = dataSize;
+				finished = true;
+				return;
+			}
 			wavFile.seek(dataOffset);
 			Serial.print("Open: ");
-			Serial.println(fileName);
+			Serial.print(fileName);
+			Serial.print(" (");
+			Serial.print(sourceSampleRate);
+			Serial.println(" Hz)");
 			byteCount = 0;
 			fileBufferLength = 0;
 			fileBufferPosition = 0;
-			resetUpsampler();
+			resetResampler();
+		}
+		void rewind(void)
+		{
+			if(!wavFile || (NULL == fileBuffer))
+			{
+				open();
+				return;
+			}
+			wavFile.seek(dataOffset);
+			Serial.print("Rewind: ");
+			Serial.print(fileName);
+			Serial.print(" (");
+			Serial.print(sourceSampleRate);
+			Serial.println(" Hz)");
+			byteCount = 0;
+			fileBufferLength = 0;
+			fileBufferPosition = 0;
+			resetResampler();
 		}
 		size_t fileBufferAvailable(void)
 		{
@@ -236,6 +350,12 @@ class SdSound : public Sound
 		}
 		bool getNextSourceSample(int16_t *sample)
 		{
+			if(!wavFile || (NULL == fileBuffer))
+			{
+				byteCount = dataSize;
+				*sample = 0;
+				return false;
+			}
 			size_t bytesToRead, bytesRead;
 			size_t frameBytes = 2 * channels;
 			size_t bufAvail = fileBufferAvailable();
@@ -295,7 +415,17 @@ class SdSound : public Sound
 	public:
 		void close(void)
 		{
-			wavFile.close();
+			if(wavFile)
+			{
+				wavFile.close();
+			}
+			if(NULL != fileBuffer)
+			{
+				free(fileBuffer);
+				fileBuffer = NULL;
+			}
+			fileBufferLength = 0;
+			fileBufferPosition = 0;
 		}
 };
 
@@ -331,13 +461,19 @@ class SdMp3Sound : public Sound
 	char *fileName;
 	size_t dataOffset;
 	File mp3File;
-	uint8_t fileBuffer[MP3_FILE_BUFFER_SIZE];
+	uint8_t *fileBuffer;
 	size_t fileBufferLength;
 	size_t fileBufferPosition;
 	MP3DecInfo *mp3DecInfo;
 	int16_t *pcmBuffer;
 	size_t pcmLength;
 	size_t pcmPosition;
+	uint32_t skipSamples;
+	uint32_t maxOutputSamples;
+	uint32_t samplesSkipped;
+	uint32_t samplesEmitted;
+	bool hasGaplessInfo;
+	bool leadSilenceTrimmed;
 
 	size_t fileBufferAvailable(void)
 	{
@@ -528,6 +664,8 @@ class SdMp3Sound : public Sound
 
 	void refillFileBuffer(void)
 	{
+		if(!mp3File || (NULL == fileBuffer))
+			return;
 		size_t avail = fileBufferAvailable();
 		if((avail < 1600) && (byteCount < dataSize))
 		{
@@ -567,7 +705,7 @@ class SdMp3Sound : public Sound
 
 	bool decodeNextFrame(void)
 	{
-		if((NULL == mp3DecInfo) || (NULL == pcmBuffer))
+		if(!mp3File || (NULL == fileBuffer) || (NULL == mp3DecInfo) || (NULL == pcmBuffer))
 			return false;
 
 		for(int attempts = 0; attempts < 128; attempts++)
@@ -713,11 +851,13 @@ class SdMp3Sound : public Sound
 			return true;
 		}
 
-		SdMp3Sound(const char *fname, size_t numBytes, size_t offset, uint32_t sr)
+		SdMp3Sound(const char *fname, size_t numBytes, size_t offset, uint32_t sr,
+		           uint32_t encDelay = 0, uint32_t encPadding = 0, uint32_t totalFrames = 0, uint32_t samplesPerFrame = 1152)
 		{
 			fileName = strdup(fname);
 			dataOffset = offset;
 			dataSize = numBytes;
+			fileBuffer = NULL;
 			mp3DecInfo = NULL;
 			pcmBuffer = NULL;
 			pcmLength = 0;
@@ -725,6 +865,26 @@ class SdMp3Sound : public Sound
 			fileBufferLength = 0;
 			fileBufferPosition = 0;
 			byteCount = 0;
+
+			// Helix MP3 decoder synthesis filterbank introduces 529 samples of startup delay
+			const uint32_t HELIX_DECODER_DELAY = 529;
+			if((totalFrames > 0) && ((encDelay > 0) || (encPadding > 0)))
+			{
+				hasGaplessInfo = true;
+				skipSamples = encDelay + HELIX_DECODER_DELAY;
+				uint64_t totalPcm = (uint64_t)totalFrames * (uint64_t)samplesPerFrame;
+				uint64_t trimTotal = (uint64_t)encDelay + (uint64_t)encPadding;
+				maxOutputSamples = (totalPcm > trimTotal) ? (uint32_t)(totalPcm - trimTotal) : 0;
+			}
+			else
+			{
+				hasGaplessInfo = false;
+				skipSamples = HELIX_DECODER_DELAY;
+				maxOutputSamples = 0;  // 0 = play until natural EOF
+			}
+			samplesSkipped = 0;
+			samplesEmitted = 0;
+			leadSilenceTrimmed = false;
 			configureSampleRate(sr);
 		}
 		~SdMp3Sound()
@@ -735,22 +895,72 @@ class SdMp3Sound : public Sound
 		void open(void)
 		{
 			close();
-			mp3File = SD.open(String("/") + fileName);
+			mp3File = sdFS().open(String("/") + fileName);
+			fileBuffer = (uint8_t *)soundAllocFast(MP3_FILE_BUFFER_SIZE);
+			mp3DecInfo = AllocateBuffers();
+			pcmBuffer = (int16_t *)soundAllocFast(MP3_MAX_PCM_SAMPLES * sizeof(int16_t));
+			if(!mp3File || (NULL == fileBuffer) || (NULL == mp3DecInfo) || (NULL == pcmBuffer))
+			{
+				Serial.print("! Failed to open MP3: ");
+				Serial.println(fileName);
+				close();
+				byteCount = dataSize;
+				finished = true;
+				return;
+			}
 			mp3File.seek(dataOffset);
 			Serial.print("Open: ");
-			Serial.println(fileName);
+			Serial.print(fileName);
+			Serial.print(" (");
+			Serial.print(sourceSampleRate);
+			Serial.println(" Hz)");
 			byteCount = 0;
 			fileBufferLength = 0;
 			fileBufferPosition = 0;
 			pcmLength = 0;
 			pcmPosition = 0;
-			resetUpsampler();
+			samplesSkipped = 0;
+			samplesEmitted = 0;
+			leadSilenceTrimmed = false;
+			resetResampler();
+		}
+		void rewind(void)
+		{
+			if(!mp3File || (NULL == fileBuffer) || (NULL == mp3DecInfo) || (NULL == pcmBuffer))
+			{
+				open();
+				return;
+			}
+			mp3File.seek(dataOffset);
+			FreeBuffers(mp3DecInfo);
 			mp3DecInfo = AllocateBuffers();
-			pcmBuffer = (int16_t *)malloc(MP3_MAX_PCM_SAMPLES * sizeof(int16_t));
+			if(NULL == mp3DecInfo)
+			{
+				close();
+				byteCount = dataSize;
+				finished = true;
+				return;
+			}
+			Serial.print("Rewind: ");
+			Serial.print(fileName);
+			Serial.print(" (");
+			Serial.print(sourceSampleRate);
+			Serial.println(" Hz)");
+			byteCount = 0;
+			fileBufferLength = 0;
+			fileBufferPosition = 0;
+			pcmLength = 0;
+			pcmPosition = 0;
+			samplesSkipped = 0;
+			samplesEmitted = 0;
+			leadSilenceTrimmed = false;
+			resetResampler();
 		}
 	protected:
 		size_t sourceAvailable(void)
 		{
+			if((maxOutputSamples > 0) && (samplesEmitted >= maxOutputSamples))
+				return 0;
 			size_t pcmAvailBytes = pcmSamplesAvailable() * 2;
 			size_t unreadFileBytes = (dataSize > byteCount) ? (dataSize - byteCount) : 0;
 			size_t inBufAvail = fileBufferAvailable();
@@ -762,26 +972,53 @@ class SdMp3Sound : public Sound
 		}
 		bool getNextSourceSample(int16_t *sample)
 		{
-			if(0 == pcmSamplesAvailable())
-			{
-				decodeNextFrame();
-			}
-			else if(pcmPosition == (pcmLength >> 1))
-			{
-				// Refill file buffer midway through the decoded PCM frame so SD reads
-				// and MP3 frame decompression do not happen on the same sample period
-				refillFileBuffer();
-			}
-
-			if(pcmSamplesAvailable() > 0)
-			{
-				*sample = pcmBuffer[pcmPosition++];
-				return true;
-			}
-			else
+			if((maxOutputSamples > 0) && (samplesEmitted >= maxOutputSamples))
 			{
 				*sample = 0;
 				return false;
+			}
+
+			while(true)
+			{
+				if(0 == pcmSamplesAvailable())
+				{
+					if(!decodeNextFrame())
+					{
+						*sample = 0;
+						return false;
+					}
+				}
+				else if(pcmPosition == (pcmLength >> 1))
+				{
+					// Refill file buffer midway through the decoded PCM frame so SD reads
+					// and MP3 frame decompression do not happen on the same sample period
+					refillFileBuffer();
+				}
+
+				int16_t s = pcmBuffer[pcmPosition++];
+
+				// Trim leading encoder/decoder delay samples
+				if(samplesSkipped < skipSamples)
+				{
+					samplesSkipped++;
+					continue;
+				}
+
+				// For MP3s without a LAME/Lavc gapless header, trim any remaining near-zero
+				// encoder startup delay (up to ~35 ms = 1536 samples) so loops don't dip
+				if(!hasGaplessInfo && !leadSilenceTrimmed)
+				{
+					if((s > -16) && (s < 16) && (samplesSkipped < skipSamples + 1536))
+					{
+						samplesSkipped++;
+						continue;
+					}
+					leadSilenceTrimmed = true;
+				}
+
+				samplesEmitted++;
+				*sample = s;
+				return true;
 			}
 		}
 	public:
@@ -790,6 +1027,11 @@ class SdMp3Sound : public Sound
 			if(mp3File)
 			{
 				mp3File.close();
+			}
+			if(NULL != fileBuffer)
+			{
+				free(fileBuffer);
+				fileBuffer = NULL;
 			}
 			if(NULL != mp3DecInfo)
 			{
@@ -831,7 +1073,14 @@ class MemSound : public Sound
 			Serial.print("Open: Internal ");
 			Serial.println(soundNum);
 			byteCount = 0;
-			resetUpsampler();
+			resetResampler();
+		}
+		void rewind(void)
+		{
+			Serial.print("Rewind: Internal ");
+			Serial.println(soundNum);
+			byteCount = 0;
+			resetResampler();
 		}
 	protected:
 		bool getNextSourceSample(int16_t *sample)
