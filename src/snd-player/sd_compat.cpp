@@ -119,54 +119,46 @@ static bool tryStandardIdfMount(int maxFreqKhz, uint8_t maxFiles)
 
 static bool tryBlockAddrSdscIdfMount(int maxFreqKhz, uint8_t maxFiles)
 {
+	sdspi_dev_handle_t devHandle = -1;
+	sdmmc_card_t *card = NULL;
+	BYTE pdrv = 0xFF;
+	bool diskioRegistered = false;
+	bool vfsRegistered = false;
+	uint8_t sec[512];
+	uint32_t partLba = 0;
+	char drv[3] = {0, ':', 0};
+	FATFS *fs = NULL;
+
 	sdspi_device_config_t slot_cfg = SDSPI_DEVICE_CONFIG_DEFAULT();
 	slot_cfg.host_id = SD_SPI_HOST;
 	slot_cfg.gpio_cs = (gpio_num_t)SDCS;
 
-	sdspi_dev_handle_t devHandle = -1;
-	if(ESP_OK != sdspi_host_init())
-		return false;
-
-	if(ESP_OK != sdspi_host_init_device(&slot_cfg, &devHandle))
-		return false;
-
 	sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-	host.slot = devHandle;
 	host.max_freq_khz = maxFreqKhz;
 
-	sdmmc_card_t *card = (sdmmc_card_t *)calloc(1, sizeof(sdmmc_card_t));
+	if(ESP_OK != sdspi_host_init())
+		goto fail;
+
+	if(ESP_OK != sdspi_host_init_device(&slot_cfg, &devHandle))
+		goto fail;
+
+	host.slot = devHandle;
+
+	card = (sdmmc_card_t *)calloc(1, sizeof(sdmmc_card_t));
 	if(NULL == card)
-	{
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
 	if(ESP_OK != sdmmc_card_init(&host, card))
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
 	// Only applies to cards that reported CCS=0 (SDSC) while actually using block addressing
 	if(0 != (card->ocr & SD_OCR_SDHC_CAP))
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
-	uint8_t sec[512];
 	if(ESP_OK != sdmmc_read_sectors(card, sec, 0, 1))
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
-	uint16_t sig0 = sec[510] | ((uint16_t)sec[511] << 8);
-	uint32_t partLba = 0;
-	if(0xAA55 == sig0)
+	if(0xAA55 == (sec[510] | ((uint16_t)sec[511] << 8)))
 	{
 		for(int p = 0; p < 4; p++)
 		{
@@ -183,65 +175,39 @@ static bool tryBlockAddrSdscIdfMount(int maxFreqKhz, uint8_t maxFiles)
 	}
 
 	if(0 == partLba)
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
 	// Switch ESP-IDF's sdmmc driver to unshifted block addressing and verify FAT VBR at partLba
 	card->ocr |= SD_OCR_SDHC_CAP;
 	if(ESP_OK != sdmmc_read_sectors(card, sec, partLba, 1))
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
-	uint16_t partSig = sec[510] | ((uint16_t)sec[511] << 8);
-	uint16_t bps = sec[11] | ((uint16_t)sec[12] << 8);
-	if((0xAA55 != partSig) || (512 != bps))
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+	if((0xAA55 != (sec[510] | ((uint16_t)sec[511] << 8))) ||
+	   (512 != (sec[11] | ((uint16_t)sec[12] << 8))))
+		goto fail;
 
 	// Register card with FatFs + VFS using ESP-IDF's native DMA sdmmc diskio driver
-	BYTE pdrv = 0xFF;
 	if((ESP_OK != ff_diskio_get_drive(&pdrv)) || (0xFF == pdrv))
-	{
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
 	ff_diskio_register_sdmmc(pdrv, card);
 	ff_sdmmc_set_disk_status_check(pdrv, false);
+	diskioRegistered = true;
 
-	char drv[3] = {(char)('0' + pdrv), ':', 0};
-	esp_vfs_fat_conf_t vfs_cfg = {
-		.base_path = SD_MOUNT_POINT,
-		.fat_drive = drv,
-		.max_files = maxFiles,
-	};
-	FATFS *fs = NULL;
-	if(ESP_OK != esp_vfs_fat_register_cfg(&vfs_cfg, &fs))
+	drv[0] = (char)('0' + pdrv);
 	{
-		ff_diskio_unregister(pdrv);
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
+		esp_vfs_fat_conf_t vfs_cfg = {
+			.base_path = SD_MOUNT_POINT,
+			.fat_drive = drv,
+			.max_files = maxFiles,
+		};
+		if(ESP_OK != esp_vfs_fat_register_cfg(&vfs_cfg, &fs))
+			goto fail;
 	}
+	vfsRegistered = true;
 
 	if(FR_OK != f_mount(fs, drv, 1))
-	{
-		esp_vfs_fat_unregister_path(SD_MOUNT_POINT);
-		ff_diskio_unregister(pdrv);
-		free(card);
-		sdspi_host_remove_device(devHandle);
-		return false;
-	}
+		goto fail;
 
 	sdCard = card;
 	compatDevHandle = devHandle;
@@ -251,6 +217,17 @@ static bool tryBlockAddrSdscIdfMount(int maxFreqKhz, uint8_t maxFiles)
 	manualCompatMount = true;
 	printCardInfo(sdCard, "block-addr SDSC compat");
 	return true;
+
+fail:
+	if(vfsRegistered)
+		esp_vfs_fat_unregister_path(SD_MOUNT_POINT);
+	if(diskioRegistered)
+		ff_diskio_unregister(pdrv);
+	if(NULL != card)
+		free(card);
+	if(devHandle >= 0)
+		sdspi_host_remove_device(devHandle);
+	return false;
 }
 
 

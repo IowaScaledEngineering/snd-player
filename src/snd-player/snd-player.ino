@@ -79,6 +79,72 @@ struct AudioFileInfo {
 	uint32_t mp3SamplesPerFrame;
 };
 
+typedef enum
+{
+	AMB_INIT,
+	AMB_QUEUE,
+	AMB_PLAY,
+	AMB_SILENCE,
+} AmbientState;
+
+typedef enum
+{
+	EVT_IDLE,
+	EVT_WAIT_FOR_END,
+	EVT_CONTINUOUS_INIT,
+	EVT_CONTINUOUS_RANDOM,
+	EVT_CONTINUOUS_SAME,
+	EVT_CONTINUOUS_WAIT,
+	EVT_CONTINUOUS_MUTE,
+	EVT_BME_BEGIN,
+	EVT_BME_WAIT1,
+	EVT_BME_MIDDLE,
+	EVT_BME_WAIT2,
+	EVT_BME_END,
+	EVT_BME_WAIT3,
+} EventState;
+
+struct EventRuntime
+{
+	EventState state;
+	uint32_t sampleNum;
+	uint32_t lastSampleNum;
+};
+
+struct AmbientRuntime
+{
+	AmbientState state;
+	uint32_t lastSampleNum;
+	uint32_t silenceDecisecs;
+	unsigned long silenceStart;
+	unsigned long silenceTick;
+};
+
+struct SoundLibrary
+{
+	std::vector<Sound *> ambientSounds;
+	std::vector<Sound *> eventSounds[4];
+	EventConfig ambientConfig;  // not used, kept for symmetry with scanSoundDirectory()
+	EventConfig eventConfig[4];
+	uint32_t eventOffDelayDecisecs[4];
+	bool hasAmbient;
+	bool hasEvents;
+};
+
+struct InputRuntime
+{
+	uint8_t inputStatus;
+	uint8_t buttonsPressed;
+	uint8_t oldButtonsPressed;
+	unsigned long pressTime;
+	uint32_t blinkCount;
+	bool enableInput[4];
+	bool oldEnableInput[4];
+	bool risingInput[4];
+	unsigned long lastInputActiveTime[4];
+	bool anyEnable;
+};
+
 
 
 uint8_t debounce(uint8_t debouncedState, uint8_t newInputs)
@@ -617,6 +683,24 @@ void scanSoundDirectory(File *rootDir, String dirName, std::vector<Sound *> *sou
 }
 
 
+static uint32_t pickRandomSoundIndex(size_t count, uint32_t lastIdx, bool printRetryStar)
+{
+	uint32_t idx = random(0, count);
+	if(count > 2)
+	{
+		// With three or more sounds, don't repeat the last one
+		while(idx == lastIdx)
+		{
+			esp_task_wdt_reset();
+			idx = random(0, count);
+			if(printRetryStar)
+				Serial.println("*");
+		}
+	}
+	return idx;
+}
+
+
 static int32_t pickBmeMiddleSound(const std::vector<Sound *> &sounds, const EventConfig &cfg)
 {
 	uint32_t middleCount = 0;
@@ -642,296 +726,215 @@ static int32_t pickBmeMiddleSound(const std::vector<Sound *> &sounds, const Even
 }
 
 
-void loop()
+static void initSoundLibrary(SoundLibrary &lib)
+{
+	lib.hasAmbient = false;
+	lib.hasEvents = false;
+	lib.ambientConfig = {MODE_ONESHOT, false, false, -1, -1};
+	for(uint8_t i = 0; i < 4; i++)
+	{
+		lib.eventConfig[i] = {MODE_ONESHOT, false, false, -1, -1};
+		lib.eventOffDelayDecisecs[i] = 0;
+	}
+}
+
+
+static void cleanupSoundLibrary(SoundLibrary &lib)
+{
+	for(size_t i = 0; i < lib.ambientSounds.size(); i++)
+	{
+		delete lib.ambientSounds[i];
+	}
+	lib.ambientSounds.clear();
+
+	for(uint8_t ch = 0; ch < 4; ch++)
+	{
+		for(size_t i = 0; i < lib.eventSounds[ch].size(); i++)
+		{
+			delete lib.eventSounds[ch][i];
+		}
+		lib.eventSounds[ch].clear();
+	}
+}
+
+
+static void loadConfigFile(SoundLibrary &lib)
+{
+	File f = sdFS().open("/config.txt");
+	if(!f)
+		return;
+
+	while(f.available())
+	{
+		char keyStr[128];
+		char valueStr[128];
+		if(!configKeyValueSplit(keyStr, sizeof(keyStr), valueStr, sizeof(valueStr), f.readStringUntil('\n').c_str()))
+			continue;
+
+		if(0 == strcasecmp(keyStr, "silenceMax"))
+		{
+			silenceDecisecsMax = atoi(valueStr);
+		}
+		else if(0 == strcasecmp(keyStr, "silenceMin"))
+		{
+			silenceDecisecsMin = atoi(valueStr);
+		}
+		else if(0 == strcasecmp(keyStr, "volumeUp"))
+		{
+			audioSetVolumeUpCoef(atoi(valueStr));
+		}
+		else if(0 == strcasecmp(keyStr, "volumeDown"))
+		{
+			audioSetVolumeDownCoef(atoi(valueStr));
+		}
+		else if(0 == strcasecmp(keyStr, "ambientVolume"))
+		{
+			audioChannelSetLevel(AUDIO_CHANNEL_AMBIENT, (uint8_t)constrain(atoi(valueStr), 0, 100));
+		}
+		else if(0 == strcasecmp(keyStr, "event1Volume"))
+		{
+			audioChannelSetLevel(0, (uint8_t)constrain(atoi(valueStr), 0, 100));
+		}
+		else if(0 == strcasecmp(keyStr, "event2Volume"))
+		{
+			audioChannelSetLevel(1, (uint8_t)constrain(atoi(valueStr), 0, 100));
+		}
+		else if(0 == strcasecmp(keyStr, "event3Volume"))
+		{
+			audioChannelSetLevel(2, (uint8_t)constrain(atoi(valueStr), 0, 100));
+		}
+		else if(0 == strcasecmp(keyStr, "event4Volume"))
+		{
+			audioChannelSetLevel(3, (uint8_t)constrain(atoi(valueStr), 0, 100));
+		}
+		else if(0 == strcasecmp(keyStr, "event1OffDelay"))
+		{
+			int val = atoi(valueStr);
+			lib.eventOffDelayDecisecs[0] = (val > 0) ? (uint32_t)val : 0;
+		}
+		else if(0 == strcasecmp(keyStr, "event2OffDelay"))
+		{
+			int val = atoi(valueStr);
+			lib.eventOffDelayDecisecs[1] = (val > 0) ? (uint32_t)val : 0;
+		}
+		else if(0 == strcasecmp(keyStr, "event3OffDelay"))
+		{
+			int val = atoi(valueStr);
+			lib.eventOffDelayDecisecs[2] = (val > 0) ? (uint32_t)val : 0;
+		}
+		else if(0 == strcasecmp(keyStr, "event4OffDelay"))
+		{
+			int val = atoi(valueStr);
+			lib.eventOffDelayDecisecs[3] = (val > 0) ? (uint32_t)val : 0;
+		}
+	}
+
+	f.close();
+}
+
+
+static void loadSoundLibrary(SoundLibrary &lib)
 {
 	File rootDir;
 
-	uint32_t ambientLastSampleNum = UINT32_MAX;   // Avoid repeating immediately when >2 sounds
-
-	uint32_t silenceDecisecs = 0;
-	unsigned long silenceStart = 0;
-	unsigned long silenceTick = 0;
-
-	bool hasAmbient = false;
-	bool hasEvents = false;
-
-	uint8_t buttonsPressed = 0, oldButtonsPressed = 0;
-	unsigned long pressTime = 0;
-	uint32_t blinkCount = UINT32_MAX;  // Prevent blink on startup when at min/max volume
-	uint8_t inputStatus = 0;
-
-	unsigned long sdDetectTime = millis();
-
-	uint32_t i, j;
-
-	std::vector<Sound *> ambientSounds;
-	std::vector<Sound *> eventSounds[4];
-
-	EventConfig ambientConfig;  // not used, but needed for symmetry with other events
-	ambientConfig.mode = MODE_ONESHOT;
-	ambientConfig.shuffle = false;
-	ambientConfig.level = false;
-	ambientConfig.beginIndex = -1;
-	ambientConfig.endIndex = -1;
-
-	EventConfig eventConfig[4];
-	for(i=0; i<4; i++)
-	{
-		eventConfig[i].mode = MODE_ONESHOT;
-		eventConfig[i].shuffle = false;
-		eventConfig[i].level = false;
-		eventConfig[i].beginIndex = -1;
-		eventConfig[i].endIndex = -1;
-	}
-
-	typedef enum
-	{
-		AMB_INIT,
-		AMB_QUEUE,
-		AMB_PLAY,
-		AMB_SILENCE,
-	} AmbientState;
-
-	typedef enum
-	{
-		EVT_IDLE,
-		EVT_WAIT_FOR_END,
-		EVT_CONTINUOUS_INIT,
-		EVT_CONTINUOUS_RANDOM,
-		EVT_CONTINUOUS_SAME,
-		EVT_CONTINUOUS_WAIT,
-		EVT_CONTINUOUS_MUTE,
-		EVT_BME_BEGIN,
-		EVT_BME_WAIT1,
-		EVT_BME_MIDDLE,
-		EVT_BME_WAIT2,
-		EVT_BME_END,
-		EVT_BME_WAIT3,
-	} EventState;
-
-	struct EventRuntime
-	{
-		EventState state;
-		uint32_t sampleNum;
-		uint32_t lastSampleNum;
-	};
-
-	AmbientState ambientState = AMB_INIT;
-	EventRuntime evt[4];
-	for(i=0; i<4; i++)
-	{
-		evt[i].state = EVT_IDLE;
-		evt[i].sampleNum = 0;
-		evt[i].lastSampleNum = UINT32_MAX;
-	}
-
 	esp_task_wdt_reset();
-	
-	Serial.println("ISE Sound Player (Polyphonic)");
-
-	Serial.print("Version: ");
-	Serial.println(VERSION_STRING);
-
-	Serial.print("Git Rev: ");
-	Serial.println(GIT_REV, HEX);
-
-	// Read NVM configuration
-	volumeStep = preferences.getUChar("volume", VOL_STEP_NOM);
-	audioSetVolumeStep(volumeStep);
-
-	// Set defaults
-	silenceDecisecsMax = 0;
-	silenceDecisecsMin = 0;
-	audioSetVolumeUpCoef(10);
-	audioSetVolumeDownCoef(8);
-	uint32_t eventOffDelayDecisecs[4] = {0, 0, 0, 0};
-	for(i=0; i<AUDIO_MAX_CHANNELS; i++)
+	if((rootDir = sdFS().open("/ambient")))
 	{
-		audioChannelSetLevel(i, 100);
-	}
-
-	bool enableInput[4] = {false, false, false, false};
-	bool oldEnableInput[4] = {false, false, false, false};
-	bool risingInput[4] = {false, false, false, false};
-	unsigned long lastInputActiveTime[4] = {0, 0, 0, 0};
-	bool enable;
-
-	esp_task_wdt_reset();
-
-
-	// Check SD card (ESP-IDF DMA SDSPI driver + automatic block-addressed SDSC support)
-	bool sdReady = sdMount(10);
-
-	if(sdReady)
-	{
-		// Check for and read config file
-		File f = sdFS().open("/config.txt");
-		if (f)
+		if(rootDir.isDirectory())
 		{
-			while(f.available())
+			Serial.println("\nFound ambient directory");
+			scanSoundDirectory(&rootDir, "ambient/", &lib.ambientSounds, &lib.ambientConfig);
+			if(lib.ambientSounds.size() > 0)
 			{
-				char keyStr[128];
-				char valueStr[128];
-				bool kvFound = configKeyValueSplit(keyStr, sizeof(keyStr), valueStr, sizeof(valueStr), f.readStringUntil('\n').c_str());
-				if (!kvFound)
-					continue;
-
-				// Okay, looks like we have a valid key/value pair, see if it's something we care about
-				if (0 == strcasecmp(keyStr, "silenceMax"))
-				{
-					silenceDecisecsMax = atoi(valueStr);
-				}
-				else if (0 == strcasecmp(keyStr, "silenceMin"))
-				{
-					silenceDecisecsMin = atoi(valueStr);
-				}
-				else if (0 == strcasecmp(keyStr, "volumeUp"))
-				{
-					audioSetVolumeUpCoef(atoi(valueStr));
-				}
-				else if (0 == strcasecmp(keyStr, "volumeDown"))
-				{
-					audioSetVolumeDownCoef(atoi(valueStr));
-				}
-				else if (0 == strcasecmp(keyStr, "ambientVolume"))
-				{
-					audioChannelSetLevel(AUDIO_CHANNEL_AMBIENT, (uint8_t)constrain(atoi(valueStr), 0, 100));
-				}
-				else if (0 == strcasecmp(keyStr, "event1Volume"))
-				{
-					audioChannelSetLevel(0, (uint8_t)constrain(atoi(valueStr), 0, 100));
-				}
-				else if (0 == strcasecmp(keyStr, "event2Volume"))
-				{
-					audioChannelSetLevel(1, (uint8_t)constrain(atoi(valueStr), 0, 100));
-				}
-				else if (0 == strcasecmp(keyStr, "event3Volume"))
-				{
-					audioChannelSetLevel(2, (uint8_t)constrain(atoi(valueStr), 0, 100));
-				}
-				else if (0 == strcasecmp(keyStr, "event4Volume"))
-				{
-					audioChannelSetLevel(3, (uint8_t)constrain(atoi(valueStr), 0, 100));
-				}
-				else if (0 == strcasecmp(keyStr, "event1OffDelay"))
-				{
-					int val = atoi(valueStr);
-					eventOffDelayDecisecs[0] = (val > 0) ? (uint32_t)val : 0;
-				}
-				else if (0 == strcasecmp(keyStr, "event2OffDelay"))
-				{
-					int val = atoi(valueStr);
-					eventOffDelayDecisecs[1] = (val > 0) ? (uint32_t)val : 0;
-				}
-				else if (0 == strcasecmp(keyStr, "event3OffDelay"))
-				{
-					int val = atoi(valueStr);
-					eventOffDelayDecisecs[2] = (val > 0) ? (uint32_t)val : 0;
-				}
-				else if (0 == strcasecmp(keyStr, "event4OffDelay"))
-				{
-					int val = atoi(valueStr);
-					eventOffDelayDecisecs[3] = (val > 0) ? (uint32_t)val : 0;
-				}
+				lib.hasAmbient = true;
 			}
 		}
-		f.close();
+		rootDir.close();
+	}
 
+	// Always scan event1..event4 directories (supports hybrid ambient + polyphonic events)
+	for(uint8_t i = 0; i < 4; i++)
+	{
 		esp_task_wdt_reset();
-		if((rootDir = sdFS().open("/ambient")))
+		char rootDirectory[8] = "/event_";  // SD.open needs preceding slash
+		rootDirectory[6] = '1' + i;
+		char directoryName[8] = "event_/";  // filename needs trailing slash
+		directoryName[5] = '1' + i;
+		if((rootDir = sdFS().open(rootDirectory)))
 		{
 			if(rootDir.isDirectory())
 			{
-				Serial.println("\nFound ambient directory");
-				scanSoundDirectory(&rootDir, "ambient/", &ambientSounds, &ambientConfig);
-				if(ambientSounds.size() > 0)
-				{
-					hasAmbient = true;
-				}
+				scanSoundDirectory(&rootDir, directoryName, &lib.eventSounds[i], &lib.eventConfig[i]);
 			}
 			rootDir.close();
 		}
+	}
+	lib.hasEvents = (lib.eventSounds[0].size() > 0) || (lib.eventSounds[1].size() > 0) ||
+	                (lib.eventSounds[2].size() > 0) || (lib.eventSounds[3].size() > 0);
 
-		// Always scan event1..event4 directories (supports hybrid ambient + polyphonic events)
-		for(i=0; i<4; i++)
+	// Fallback: if no sounds were found in /ambient or /event1..4, treat WAV/MP3 files in / as ambient
+	if(!lib.hasAmbient && !lib.hasEvents)
+	{
+		esp_task_wdt_reset();
+		if((rootDir = sdFS().open("/")))
 		{
-			esp_task_wdt_reset();
-			char rootDirectory[8] = "/event_";  // SD.open needs preceding slash
-			rootDirectory[6] = '1' + i;
-			char directoryName[8] = "event_/";  // filename needs trailing slash
-			directoryName[5] = '1' + i;
-			if((rootDir = sdFS().open(rootDirectory)))
+			if(rootDir.isDirectory())
 			{
-				if(rootDir.isDirectory())
+				Serial.println("\nNo sounds in ambient/event folders; scanning root directory as ambient");
+				scanSoundDirectory(&rootDir, "", &lib.ambientSounds, &lib.ambientConfig);
+				if(lib.ambientSounds.size() > 0)
 				{
-					scanSoundDirectory(&rootDir, directoryName, &eventSounds[i], &eventConfig[i]);
+					lib.hasAmbient = true;
 				}
-				rootDir.close();
-			}
-		}
-		hasEvents = (eventSounds[0].size() > 0) || (eventSounds[1].size() > 0) ||
-		            (eventSounds[2].size() > 0) || (eventSounds[3].size() > 0);
-
-		// Fallback: if no sounds were found in /ambient or /event1..4, treat WAV/MP3 files in / as ambient
-		if(!hasAmbient && !hasEvents)
-		{
-			esp_task_wdt_reset();
-			if((rootDir = sdFS().open("/")))
-			{
-				if(rootDir.isDirectory())
-				{
-					Serial.println("\nNo sounds in ambient/event folders; scanning root directory as ambient");
-					scanSoundDirectory(&rootDir, "", &ambientSounds, &ambientConfig);
-					if(ambientSounds.size() > 0)
-					{
-						hasAmbient = true;
-					}
-				}
-				else
-				{
-					Serial.println("! Root path / is not a directory");
-				}
-				rootDir.close();
 			}
 			else
 			{
-				Serial.println("! Failed to open root directory /");
+				Serial.println("! Root path / is not a directory");
 			}
+			rootDir.close();
+		}
+		else
+		{
+			Serial.println("! Failed to open root directory /");
 		}
 	}
+}
 
+
+static void printStartupSummary(const SoundLibrary &lib)
+{
 	Serial.println("");
 
-	if(hasAmbient && hasEvents)
+	if(lib.hasAmbient && lib.hasEvents)
 	{
 		Serial.println("Mode: Polyphonic Ambient + Event");
 	}
-	else if(hasAmbient)
+	else if(lib.hasAmbient)
 	{
 		Serial.println("Mode: Ambient Only (input-gated)");
 	}
-	else if(hasEvents)
+	else if(lib.hasEvents)
 	{
 		Serial.println("Mode: Polyphonic Event");
 	}
 
-	if(hasEvents)
+	if(lib.hasEvents)
 	{
-		for(i=0; i<4; i++)
+		for(uint8_t i = 0; i < 4; i++)
 		{
 			Serial.print("Event ");
 			Serial.print(i + 1);
 			Serial.print(" Mode: ");
-			switch(eventConfig[i].mode)
+			switch(lib.eventConfig[i].mode)
 			{
 				case MODE_ONESHOT:
 					Serial.println("One Shot");
 					break;
 				case MODE_CONTINUOUS:
 					Serial.print("Continuous");
-					if(eventConfig[i].level)
+					if(lib.eventConfig[i].level)
 						Serial.print(" Level");
-					if(eventConfig[i].shuffle)
+					if(lib.eventConfig[i].shuffle)
 						Serial.print(" Shuffle");
 					Serial.println("");
 					break;
@@ -960,592 +963,610 @@ void loop()
 	Serial.print("Ambient Level: ");
 	Serial.print(audioChannelGetLevel(AUDIO_CHANNEL_AMBIENT));
 	Serial.println("%");
-	for(i=0; i<4; i++)
+	for(uint8_t i = 0; i < 4; i++)
 	{
 		Serial.print("Event ");
 		Serial.print(i + 1);
 		Serial.print(" Level: ");
 		Serial.print(audioChannelGetLevel(i));
 		Serial.print("%, Off Delay: ");
-		Serial.print(eventOffDelayDecisecs[i]/10.0, 1);
+		Serial.print(lib.eventOffDelayDecisecs[i]/10.0, 1);
 		Serial.println("s");
 	}
 
 	Serial.println("");
+}
 
-	esp_task_wdt_reset();
 
-	if(hasAmbient || hasEvents)
+static void blinkStartupReady(void)
+{
+	// Two sets of fast double blinks on blue LED
+	for(uint8_t i = 0; i < 2; i++)
 	{
-		Serial.print("Using SD card sounds (");
-		Serial.print(ambientSounds.size() + eventSounds[0].size() + eventSounds[1].size() + eventSounds[2].size() + eventSounds[3].size());
-		Serial.println(")");
-		// Two sets of fast double blinks on blue LED
-		for(i=0; i<2; i++)
+		gpio_set_level(LEDA, 1); delay(100); gpio_set_level(LEDA, 0); delay(100);
+		gpio_set_level(LEDA, 1); delay(100); gpio_set_level(LEDA, 0); delay((0 == i) ? 350 : 250);
+		esp_task_wdt_reset();
+	}
+}
+
+
+static void waitForSdCardInsert(unsigned long *sdDetectTime)
+{
+	// Blink blue / orange until an SD card is continuously inserted for 500ms
+	while(1)
+	{
+		gpio_set_level(LEDA, 1); delay(250); gpio_set_level(LEDA, 0);
+		esp_task_wdt_reset();
+		gpio_set_level(LEDB, 1); delay(250); gpio_set_level(LEDB, 0);
+		esp_task_wdt_reset();
+		if(0 == gpio_get_level(SDDET))
 		{
-			gpio_set_level(LEDA, 1); delay(100); gpio_set_level(LEDA, 0); delay(100);
-			gpio_set_level(LEDA, 1); delay(100); gpio_set_level(LEDA, 0); delay((0 == i) ? 350 : 250);
-			esp_task_wdt_reset();
+			if(millis() - *sdDetectTime >= 500)  // Need 500ms of continuous insertion
+			{
+				Serial.println("SD Card Inserted");
+				restart = true;
+				break;
+			}
+		}
+		else
+		{
+			*sdDetectTime = millis();
 		}
 	}
-	else
+}
+
+
+static uint8_t readHardwareInputs(void)
+{
+	uint8_t status = 0;
+	if(!gpio_get_level(VOLUP)) status |= VOL_UP_BUTTON;
+	if(!gpio_get_level(VOLDN)) status |= VOL_DN_BUTTON;
+	if(!gpio_get_level(EN1))   status |= EN1_INPUT;
+	if(!gpio_get_level(EN2))   status |= EN2_INPUT;
+	if(!gpio_get_level(EN3))   status |= EN3_INPUT;
+	if(!gpio_get_level(EN4))   status |= EN4_INPUT;
+	return status;
+}
+
+
+static void updateVolumeControls(InputRuntime &in)
+{
+	// Turn off volume LED after hold duration
+	uint16_t ledHoldTime;
+	switch(volumeStep)
 	{
-		Serial.println("No valid sounds on SD card!");
-		// Blink blue / orange
-		while(1)
+		case 0:
+		case VOL_STEP_MAX:
+			ledHoldTime = 50;
+			break;
+		case VOL_STEP_NOM:
+			ledHoldTime = 1000;
+			break;
+		default:
+			ledHoldTime = 100;
+			break;
+	}
+	if(millis() - in.pressTime >= ledHoldTime)
+	{
+		gpio_set_level(LEDB, 0);
+	}
+
+	if((0 == volumeStep) || (VOL_STEP_MAX == volumeStep))
+	{
+		if((millis() - in.pressTime >= (unsigned long)(2 * ledHoldTime)) && (in.blinkCount < 4))
 		{
-			gpio_set_level(LEDA, 1); delay(250); gpio_set_level(LEDA, 0);
-			esp_task_wdt_reset();
-			gpio_set_level(LEDB, 1); delay(250); gpio_set_level(LEDB, 0);
-			esp_task_wdt_reset();
-			if(0 == gpio_get_level(SDDET))
+			in.pressTime = millis();  // Trigger another blink
+			gpio_set_level(LEDB, 1);
+			in.blinkCount++;
+		}
+	}
+
+	// Find rising edge of volume up button
+	if((in.buttonsPressed ^ in.oldButtonsPressed) & (in.buttonsPressed & VOL_UP_BUTTON))
+	{
+		in.pressTime = millis();
+		if(volumeStep < VOL_STEP_MAX)
+		{
+			volumeStep++;
+			audioSetVolumeStep(volumeStep);
+			preferences.putUChar("volume", volumeStep);
+		}
+		Serial.print("Vol Up: ");
+		Serial.println(volumeStep);
+		gpio_set_level(LEDB, 1);
+		in.blinkCount = 0;
+	}
+
+	// Find rising edge of volume down button
+	if((in.buttonsPressed ^ in.oldButtonsPressed) & (in.buttonsPressed & VOL_DN_BUTTON))
+	{
+		in.pressTime = millis();
+		if(volumeStep > 0)
+		{
+			volumeStep--;
+			audioSetVolumeStep(volumeStep);
+			preferences.putUChar("volume", volumeStep);
+		}
+		Serial.print("Vol Dn: ");
+		Serial.println(volumeStep);
+		gpio_set_level(LEDB, 1);
+		in.blinkCount = 0;
+	}
+
+	in.oldButtonsPressed = in.buttonsPressed;
+}
+
+
+static void handleSerialCommands(void)
+{
+	if(Serial.available() > 0)
+	{
+		uint8_t serialChar = Serial.read();
+		switch(serialChar)
+		{
+			case 'q':
+				restart = true;
+				break;
+			case '~':
+				Serial.print("Clearing preferences...");
+				preferences.clear();
+				break;
+		}
+	}
+}
+
+
+static void updateEnableInputs(InputRuntime &in, const SoundLibrary &lib)
+{
+	static const uint8_t enableMasks[4] = {EN1_INPUT, EN2_INPUT, EN3_INPUT, EN4_INPUT};
+	unsigned long nowMs = millis();
+
+	in.anyEnable = false;
+	for(uint8_t i = 0; i < 4; i++)
+	{
+		bool rawActive = (0 != (in.buttonsPressed & enableMasks[i]));
+		if(rawActive)
+		{
+			in.enableInput[i] = true;
+			in.lastInputActiveTime[i] = nowMs;
+		}
+		else if(in.enableInput[i] && (lib.eventOffDelayDecisecs[i] > 0))
+		{
+			if(nowMs - in.lastInputActiveTime[i] >= (100UL * lib.eventOffDelayDecisecs[i]))
 			{
-				// Card inserted
-				if(millis() - sdDetectTime >= 500)  //  Need 500ms of continuous insertion
+				in.enableInput[i] = false;
+			}
+		}
+		else
+		{
+			in.enableInput[i] = false;
+		}
+
+		in.risingInput[i] = in.enableInput[i] && !in.oldEnableInput[i];
+		in.oldEnableInput[i] = in.enableInput[i];
+		if(in.enableInput[i])
+		{
+			in.anyEnable = true;
+		}
+	}
+
+	gpio_set_level(LEDA, in.anyEnable ? 1 : 0);
+}
+
+
+static void updateAmbientChannel(AmbientRuntime &amb, const SoundLibrary &lib, bool anyEnable)
+{
+	switch(amb.state)
+	{
+		case AMB_INIT:
+			Serial.println("Ambient Channel Init");
+			audioChannelSetMutedImmediate(AUDIO_CHANNEL_AMBIENT);
+			if(lib.hasEvents)
+			{
+				// Hybrid mode: fade ambient in and play continuously in background
+				audioChannelUnmute(AUDIO_CHANNEL_AMBIENT);
+			}
+			amb.state = AMB_QUEUE;
+			break;
+
+		case AMB_QUEUE:
+			if(!audioChannelHasQueued(AUDIO_CHANNEL_AMBIENT))
+			{
+				printMemoryUsage();
+
+				uint32_t ambSampleNum = pickRandomSoundIndex(lib.ambientSounds.size(), amb.lastSampleNum, true);
+				Serial.print("Ambient Queueing... ");
+				Serial.println(ambSampleNum);
+				audioChannelQueue(AUDIO_CHANNEL_AMBIENT, lib.ambientSounds[ambSampleNum]);
+				amb.lastSampleNum = ambSampleNum;
+				amb.state = AMB_PLAY;
+			}
+			break;
+
+		case AMB_PLAY:
+			if(!lib.hasEvents)
+			{
+				// Ambient-only mode: any input unmutes ambient, no input mutes ambient
+				if(anyEnable)
+					audioChannelUnmute(AUDIO_CHANNEL_AMBIENT);
+				else
+					audioChannelMute(AUDIO_CHANNEL_AMBIENT);
+			}
+			else
+			{
+				// Hybrid mode: ambient plays continuously alongside events
+				audioChannelUnmute(AUDIO_CHANNEL_AMBIENT);
+			}
+
+			if(0 == silenceDecisecsMax)
+			{
+				// No silence configured: pre-queue next ambient track immediately for seamless gapless looping
+				if(!audioChannelHasQueued(AUDIO_CHANNEL_AMBIENT))
 				{
-					Serial.println("SD Card Inserted");
-					restart = true;
-					break;
+					uint32_t ambSampleNum = pickRandomSoundIndex(lib.ambientSounds.size(), amb.lastSampleNum, false);
+					Serial.print("Ambient Queueing... ");
+					Serial.println(ambSampleNum);
+					audioChannelQueue(AUDIO_CHANNEL_AMBIENT, lib.ambientSounds[ambSampleNum]);
+					amb.lastSampleNum = ambSampleNum;
+				}
+			}
+			else if(!audioChannelIsPlaying(AUDIO_CHANNEL_AMBIENT))
+			{
+				// Done playing, add configured silence
+				amb.silenceDecisecs = (silenceDecisecsMax > silenceDecisecsMin)
+				                      ? random(silenceDecisecsMin, silenceDecisecsMax)
+				                      : silenceDecisecsMin;
+				Serial.print("Silence... ");
+				Serial.print(amb.silenceDecisecs/10.0, 1);
+				Serial.println("s");
+				amb.silenceStart = millis();
+				amb.silenceTick = amb.silenceStart;
+				amb.state = AMB_SILENCE;
+			}
+			break;
+
+		case AMB_SILENCE:
+			if(millis() - amb.silenceTick >= 1000)
+			{
+				amb.silenceTick += 1000;
+				Serial.print("-");
+			}
+			if(millis() - amb.silenceStart >= (100UL * amb.silenceDecisecs))
+			{
+				if(amb.silenceTick != amb.silenceStart)
+					Serial.print("\n");   // We printed some ticks above, so send a newline
+				amb.state = AMB_QUEUE;
+			}
+			break;
+	}
+}
+
+
+static void updateEventChannel(uint8_t ch, EventRuntime &evt, const SoundLibrary &lib, bool enableIn, bool risingIn)
+{
+	const std::vector<Sound *> &sounds = lib.eventSounds[ch];
+	const EventConfig &cfg = lib.eventConfig[ch];
+
+	switch(evt.state)
+	{
+		case EVT_IDLE:
+			if(enableIn)
+			{
+				if(risingIn && (MODE_ONESHOT == cfg.mode))
+				{
+					audioChannelSetGainFull(ch);
+					printMemoryUsage();
+					Serial.print("Event ");
+					Serial.print(ch + 1);
+					Serial.println(": One Shot Mode");
+
+					evt.sampleNum = random(0, sounds.size());
+					Serial.print("Queueing... ");
+					Serial.println(evt.sampleNum);
+					audioChannelQueue(ch, sounds[evt.sampleNum]);
+					evt.state = EVT_WAIT_FOR_END;
+				}
+				else if(MODE_CONTINUOUS == cfg.mode)
+				{
+					evt.state = EVT_CONTINUOUS_INIT;
+				}
+				else if(MODE_BME == cfg.mode)
+				{
+					evt.state = EVT_BME_BEGIN;
+				}
+			}
+			break;
+
+		case EVT_WAIT_FOR_END:
+			if(!audioChannelIsPlaying(ch))
+			{
+				audioChannelSetGainFull(ch);
+				evt.state = EVT_IDLE;
+			}
+			break;
+
+		case EVT_CONTINUOUS_INIT:
+			audioChannelSetGainFull(ch);
+			printMemoryUsage();
+			Serial.print("Event ");
+			Serial.print(ch + 1);
+			Serial.println(": Continuous Mode");
+			evt.lastSampleNum = UINT32_MAX;
+			evt.state = EVT_CONTINUOUS_RANDOM;
+			break;
+
+		case EVT_CONTINUOUS_RANDOM:
+			evt.sampleNum = pickRandomSoundIndex(sounds.size(), evt.lastSampleNum, true);
+			Serial.print("Event ");
+			Serial.print(ch + 1);
+			Serial.print(" Queueing... ");
+			Serial.println(evt.sampleNum);
+			audioChannelQueue(ch, sounds[evt.sampleNum]);
+			evt.lastSampleNum = evt.sampleNum;
+			evt.state = EVT_CONTINUOUS_WAIT;
+			break;
+
+		case EVT_CONTINUOUS_SAME:
+			Serial.print("Event ");
+			Serial.print(ch + 1);
+			Serial.print(" Re-Queueing... ");
+			Serial.println(evt.sampleNum);
+			audioChannelQueue(ch, sounds[evt.sampleNum]);
+			evt.state = EVT_CONTINUOUS_WAIT;
+			break;
+
+		case EVT_CONTINUOUS_WAIT:
+			if(enableIn)
+			{
+				// Enable still active
+				if(!audioChannelHasQueued(ch))
+				{
+					// Queue empty
+					if(cfg.shuffle)
+						evt.state = EVT_CONTINUOUS_RANDOM;
+					else
+						evt.state = EVT_CONTINUOUS_SAME;
 				}
 			}
 			else
 			{
-				sdDetectTime = millis();
+				// Enable not active
+				audioChannelClearQueue(ch);  // Remove anything queued so it doesn't play
+
+				evt.lastSampleNum = UINT32_MAX;
+				if(cfg.level)
+				{
+					audioChannelMute(ch);
+					evt.state = EVT_CONTINUOUS_MUTE;
+				}
+				else
+				{
+					evt.state = EVT_WAIT_FOR_END;
+				}
 			}
+			break;
+
+		case EVT_CONTINUOUS_MUTE:
+			audioChannelMute(ch);
+			if(audioChannelIsMuted(ch) || !audioChannelIsPlaying(ch))
+			{
+				audioChannelStop(ch);
+				evt.state = EVT_WAIT_FOR_END;
+			}
+			break;
+
+		case EVT_BME_BEGIN:
+			audioChannelSetGainFull(ch);
+			printMemoryUsage();
+			Serial.print("Event ");
+			Serial.print(ch + 1);
+			Serial.println(": BME Mode");
+
+			// Queue begin file if one exists
+			if(cfg.beginIndex >= 0)
+			{
+				audioChannelQueue(ch, sounds[cfg.beginIndex]);
+			}
+			evt.state = EVT_BME_WAIT1;
+			break;
+
+		case EVT_BME_WAIT1:
+			if(!audioChannelHasQueued(ch))
+			{
+				if(!enableIn)
+					evt.state = EVT_BME_END;
+				else
+					evt.state = EVT_BME_MIDDLE;
+			}
+			break;
+
+		case EVT_BME_MIDDLE:
+		{
+			int32_t middleIdx = pickBmeMiddleSound(sounds, cfg);
+			if(middleIdx >= 0)
+			{
+				evt.sampleNum = (uint32_t)middleIdx;
+				audioChannelQueue(ch, sounds[evt.sampleNum]);
+			}
+			evt.state = EVT_BME_WAIT2;
+			break;
 		}
+
+		case EVT_BME_WAIT2:
+			if(!enableIn)
+			{
+				evt.state = EVT_BME_END;
+			}
+			else if(!audioChannelHasQueued(ch))
+			{
+				int32_t middleIdx = pickBmeMiddleSound(sounds, cfg);
+				if(middleIdx >= 0)
+				{
+					evt.sampleNum = (uint32_t)middleIdx;
+					audioChannelQueue(ch, sounds[evt.sampleNum]);
+				}
+			}
+			break;
+
+		case EVT_BME_END:
+			// Queue end file if it exists, overwriting any queued middle sound immediately
+			if(cfg.endIndex >= 0)
+			{
+				audioChannelQueueOverwrite(ch, sounds[cfg.endIndex]);
+			}
+			else
+			{
+				audioChannelClearQueue(ch);
+			}
+			evt.state = EVT_BME_WAIT3;
+			break;
+
+		case EVT_BME_WAIT3:
+			// Wait until the end sound has started playing (dequeued)
+			if(!audioChannelHasQueued(ch))
+			{
+				evt.state = EVT_WAIT_FOR_END;
+			}
+			break;
+	}
+}
+
+
+static void checkSdCardRemoved(unsigned long *sdDetectTime)
+{
+	gpio_set_level(AUX1, 1);  // AUX1 timing probe: SD detect check
+	if(1 == gpio_get_level(SDDET))
+	{
+		// Card removed
+		if(millis() - *sdDetectTime >= 500)  // Need 500ms of continuous removal
+		{
+			Serial.println("SD Card Removed");
+			restart = true;
+		}
+	}
+	else
+	{
+		*sdDetectTime = millis();
+	}
+	gpio_set_level(AUX1, 0);
+}
+
+
+void loop()
+{
+	SoundLibrary lib;
+	initSoundLibrary(lib);
+
+	AmbientRuntime ambient = {AMB_INIT, UINT32_MAX, 0, 0, 0};
+	EventRuntime evt[4];
+	for(uint8_t i = 0; i < 4; i++)
+	{
+		evt[i] = {EVT_IDLE, 0, UINT32_MAX};
+	}
+
+	InputRuntime inputs = {};
+	inputs.blinkCount = UINT32_MAX;  // Prevent blink on startup when at min/max volume
+
+	unsigned long sdDetectTime = millis();
+
+	esp_task_wdt_reset();
+
+	Serial.println("ISE Sound Player (Polyphonic)");
+	Serial.print("Version: ");
+	Serial.println(VERSION_STRING);
+	Serial.print("Git Rev: ");
+	Serial.println(GIT_REV, HEX);
+
+	// Read NVM configuration and apply defaults
+	volumeStep = preferences.getUChar("volume", VOL_STEP_NOM);
+	audioSetVolumeStep(volumeStep);
+	silenceDecisecsMax = 0;
+	silenceDecisecsMin = 0;
+	audioSetVolumeUpCoef(10);
+	audioSetVolumeDownCoef(8);
+	for(uint8_t i = 0; i < AUDIO_MAX_CHANNELS; i++)
+	{
+		audioChannelSetLevel(i, 100);
+	}
+
+	esp_task_wdt_reset();
+
+	// Mount SD card (ESP-IDF DMA SDSPI driver + automatic block-addressed SDSC support)
+	if(sdMount(10))
+	{
+		loadConfigFile(lib);
+		loadSoundLibrary(lib);
+	}
+
+	printStartupSummary(lib);
+	esp_task_wdt_reset();
+
+	if(lib.hasAmbient || lib.hasEvents)
+	{
+		size_t totalSounds = lib.ambientSounds.size() + lib.eventSounds[0].size() +
+		                     lib.eventSounds[1].size() + lib.eventSounds[2].size() + lib.eventSounds[3].size();
+		Serial.print("Using SD card sounds (");
+		Serial.print(totalSounds);
+		Serial.println(")");
+		blinkStartupReady();
+	}
+	else
+	{
+		Serial.println("No valid sounds on SD card!");
+		waitForSdCardInsert(&sdDetectTime);
+		restart = false;
+		Serial.print("\n*** Restarting ***\n\n");
+		sdUnmount();
+		return;
 	}
 
 	audioInit();
-	
 	printMemoryUsage();
 
 	while(1)
 	{
 		esp_task_wdt_reset();
 
-		// Read inputs
-		if(gpio_get_level(VOLUP))
-			inputStatus &= ~VOL_UP_BUTTON;
-		else
-			inputStatus |= VOL_UP_BUTTON;
-
-		if(gpio_get_level(VOLDN))
-			inputStatus &= ~VOL_DN_BUTTON;
-		else
-			inputStatus |= VOL_DN_BUTTON;
-
-		if(gpio_get_level(EN1))
-			inputStatus &= ~EN1_INPUT;
-		else
-			inputStatus |= EN1_INPUT;
-
-		if(gpio_get_level(EN2))
-			inputStatus &= ~EN2_INPUT;
-		else
-			inputStatus |= EN2_INPUT;
-
-		if(gpio_get_level(EN3))
-			inputStatus &= ~EN3_INPUT;
-		else
-			inputStatus |= EN3_INPUT;
-
-		if(gpio_get_level(EN4))
-			inputStatus &= ~EN4_INPUT;
-		else
-			inputStatus |= EN4_INPUT;
+		inputs.inputStatus = readHardwareInputs();
 
 		// Do things on 10ms interval
 		if(timerTick)
 		{
 			timerTick = false;
-
-			// Debounce
-			buttonsPressed = debounce(buttonsPressed, inputStatus);
-			
+			inputs.buttonsPressed = debounce(inputs.buttonsPressed, inputs.inputStatus);
 			audioProcessVolume();
 		}
 
-		// Turn off volume LED
-		uint16_t ledHoldTime;
-		switch(volumeStep)
+		updateVolumeControls(inputs);
+		handleSerialCommands();
+		updateEnableInputs(inputs, lib);
+
+		if(lib.hasAmbient)
 		{
-			case 0:
-			case VOL_STEP_MAX:
-				ledHoldTime = 50;
-				break;
-			case VOL_STEP_NOM:
-				ledHoldTime = 1000;
-				break;
-			default:
-				ledHoldTime = 100;
-				break;
-		}
-		if(millis() - pressTime >= ledHoldTime)
-		{
-			gpio_set_level(LEDB, 0);
+			updateAmbientChannel(ambient, lib, inputs.anyEnable);
 		}
 
-		if( (0 == volumeStep) || (VOL_STEP_MAX == volumeStep) )
-		{
-			if((millis() - pressTime >= (unsigned long)(2 * ledHoldTime)) && (blinkCount < 4))
-			{
-				pressTime = millis();  // Trigger another blink
-				gpio_set_level(LEDB, 1);
-				blinkCount++;
-			}
-		}
-
-		// Find rising edge of volume up button
-		if((buttonsPressed ^ oldButtonsPressed) & (buttonsPressed & VOL_UP_BUTTON))
-		{
-			pressTime = millis();
-			if(volumeStep < VOL_STEP_MAX)
-			{
-				volumeStep++;
-				audioSetVolumeStep(volumeStep);
-				preferences.putUChar("volume", volumeStep);
-			}
-			Serial.print("Vol Up: ");
-			Serial.println(volumeStep);
-			gpio_set_level(LEDB, 1);
-			blinkCount = 0;
-		}
-
-		// Find rising edge of volume down button
-		if((buttonsPressed ^ oldButtonsPressed) & (buttonsPressed & VOL_DN_BUTTON))
-		{
-			pressTime = millis();
-			if(volumeStep > 0)
-			{
-				volumeStep--;
-				audioSetVolumeStep(volumeStep);
-				preferences.putUChar("volume", volumeStep);
-			}
-			Serial.print("Vol Dn: ");
-			Serial.println(volumeStep);
-			gpio_set_level(LEDB, 1);
-			blinkCount = 0;
-		}
-
-		oldButtonsPressed = buttonsPressed;
-
-		// Check for serial input
-		if(Serial.available() > 0)
-		{
-			uint8_t serialChar = Serial.read();
-			switch(serialChar)
-			{
-				case 'q':
-					restart = true;
-					break;
-				case '~':
-					Serial.print("Clearing preferences...");
-					preferences.clear();
-					break;
-			}
-		}
-
-		// Figure out if any enable inputs are active (applying per-channel sensor off-delay) and light LED
-		bool rawEnableInput[4];
-		rawEnableInput[0] = (buttonsPressed & (EN1_INPUT)) ? true : false;
-		rawEnableInput[1] = (buttonsPressed & (EN2_INPUT)) ? true : false;
-		rawEnableInput[2] = (buttonsPressed & (EN3_INPUT)) ? true : false;
-		rawEnableInput[3] = (buttonsPressed & (EN4_INPUT)) ? true : false;
-
-		unsigned long nowMs = millis();
-		for(i=0; i<4; i++)
-		{
-			if(rawEnableInput[i])
-			{
-				enableInput[i] = true;
-				lastInputActiveTime[i] = nowMs;
-			}
-			else if(enableInput[i] && (eventOffDelayDecisecs[i] > 0))
-			{
-				if(nowMs - lastInputActiveTime[i] >= (100UL * eventOffDelayDecisecs[i]))
-				{
-					enableInput[i] = false;
-				}
-			}
-			else
-			{
-				enableInput[i] = false;
-			}
-
-			if(enableInput[i] && !oldEnableInput[i])
-				risingInput[i] = true;
-			else
-				risingInput[i] = false;
-			oldEnableInput[i] = enableInput[i];
-		}
-		enable = enableInput[0] || enableInput[1] || enableInput[2] || enableInput[3];
-
-		if(enable)
-		{
-			gpio_set_level(LEDA, 1);
-		}
-		else
-		{
-			gpio_set_level(LEDA, 0);
-		}
-
-		// Independent Ambient Channel State Machine (Channel 4)
-		if(hasAmbient)
-		{
-			switch(ambientState)
-			{
-				case AMB_INIT:
-					Serial.println("Ambient Channel Init");
-					audioChannelSetMutedImmediate(AUDIO_CHANNEL_AMBIENT);
-					if(hasEvents)
-					{
-						// Hybrid mode: fade ambient in and play continuously in background
-						audioChannelUnmute(AUDIO_CHANNEL_AMBIENT);
-					}
-					ambientState = AMB_QUEUE;
-					break;
-
-				case AMB_QUEUE:
-					if(!audioChannelHasQueued(AUDIO_CHANNEL_AMBIENT))
-					{
-						printMemoryUsage();
-
-						uint32_t ambSampleNum = random(0, ambientSounds.size());
-						if(ambientSounds.size() > 2)
-						{
-							// With three or more sounds, don't repeat the last one
-							while(ambSampleNum == ambientLastSampleNum)
-							{
-								esp_task_wdt_reset();
-								ambSampleNum = random(0, ambientSounds.size());
-								Serial.println("*");
-							}
-						}
-						Serial.print("Ambient Queueing... ");
-						Serial.println(ambSampleNum);
-						audioChannelQueue(AUDIO_CHANNEL_AMBIENT, ambientSounds[ambSampleNum]);
-						ambientLastSampleNum = ambSampleNum;
-						ambientState = AMB_PLAY;
-					}
-					break;
-
-				case AMB_PLAY:
-					if(!hasEvents)
-					{
-						// Ambient-only mode: any input unmutes ambient, no input mutes ambient
-						if(enable)
-							audioChannelUnmute(AUDIO_CHANNEL_AMBIENT);
-						else
-							audioChannelMute(AUDIO_CHANNEL_AMBIENT);
-					}
-					else
-					{
-						// Hybrid mode: ambient plays continuously alongside events
-						audioChannelUnmute(AUDIO_CHANNEL_AMBIENT);
-					}
-
-					if(0 == silenceDecisecsMax)
-					{
-						// No silence configured: pre-queue next ambient track immediately for seamless gapless looping
-						if(!audioChannelHasQueued(AUDIO_CHANNEL_AMBIENT))
-						{
-							uint32_t ambSampleNum = random(0, ambientSounds.size());
-							if(ambientSounds.size() > 2)
-							{
-								while(ambSampleNum == ambientLastSampleNum)
-								{
-									esp_task_wdt_reset();
-									ambSampleNum = random(0, ambientSounds.size());
-								}
-							}
-							Serial.print("Ambient Queueing... ");
-							Serial.println(ambSampleNum);
-							audioChannelQueue(AUDIO_CHANNEL_AMBIENT, ambientSounds[ambSampleNum]);
-							ambientLastSampleNum = ambSampleNum;
-						}
-					}
-					else if(!audioChannelIsPlaying(AUDIO_CHANNEL_AMBIENT))
-					{
-						// Done playing, add configured silence
-						silenceDecisecs = (silenceDecisecsMax > silenceDecisecsMin)
-						                  ? random(silenceDecisecsMin, silenceDecisecsMax)
-						                  : silenceDecisecsMin;
-						Serial.print("Silence... ");
-						Serial.print(silenceDecisecs/10.0, 1);
-						Serial.println("s");
-						silenceStart = millis();
-						silenceTick = silenceStart;
-						ambientState = AMB_SILENCE;
-					}
-					break;
-
-				case AMB_SILENCE:
-					if(millis() - silenceTick >= 1000)
-					{
-						silenceTick += 1000;
-						Serial.print("-");
-					}
-					if(millis() - silenceStart >= (100UL * silenceDecisecs))
-					{
-						if(silenceTick != silenceStart)
-							Serial.print("\n");   // We printed some ticks above, so send a newline
-						ambientState = AMB_QUEUE;
-					}
-					break;
-			}
-		}
-
-		// Independent Event Channel State Machines (Channels 0..3 -> event1..event4)
-		if(hasEvents)
+		if(lib.hasEvents)
 		{
 			for(uint8_t ch = 0; ch < 4; ch++)
 			{
-				if(0 == eventSounds[ch].size())
-					continue;
-
-				switch(evt[ch].state)
+				if(lib.eventSounds[ch].size() > 0)
 				{
-					case EVT_IDLE:
-						if(enableInput[ch])
-						{
-							if((risingInput[ch]) && (MODE_ONESHOT == eventConfig[ch].mode))
-							{
-								audioChannelSetGainFull(ch);
-								printMemoryUsage();
-								Serial.print("Event ");
-								Serial.print(ch + 1);
-								Serial.println(": One Shot Mode");
-
-								evt[ch].sampleNum = random(0, eventSounds[ch].size());
-								Serial.print("Queueing... ");
-								Serial.println(evt[ch].sampleNum);
-								audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
-								evt[ch].state = EVT_WAIT_FOR_END;
-							}
-							else if(MODE_CONTINUOUS == eventConfig[ch].mode)
-							{
-								evt[ch].state = EVT_CONTINUOUS_INIT;
-							}
-							else if(MODE_BME == eventConfig[ch].mode)
-							{
-								evt[ch].state = EVT_BME_BEGIN;
-							}
-						}
-						break;
-
-					case EVT_WAIT_FOR_END:
-						if(!audioChannelIsPlaying(ch))
-						{
-							audioChannelSetGainFull(ch);
-							evt[ch].state = EVT_IDLE;
-						}
-						break;
-
-					case EVT_CONTINUOUS_INIT:
-						audioChannelSetGainFull(ch);
-						printMemoryUsage();
-						Serial.print("Event ");
-						Serial.print(ch + 1);
-						Serial.println(": Continuous Mode");
-						evt[ch].lastSampleNum = UINT32_MAX;
-						evt[ch].state = EVT_CONTINUOUS_RANDOM;
-						break;
-
-					case EVT_CONTINUOUS_RANDOM:
-						evt[ch].sampleNum = random(0, eventSounds[ch].size());
-						if(eventSounds[ch].size() > 2)
-						{
-							// With three or more sounds, don't repeat the last one
-							while(evt[ch].sampleNum == evt[ch].lastSampleNum)
-							{
-								esp_task_wdt_reset();
-								evt[ch].sampleNum = random(0, eventSounds[ch].size());
-								Serial.println("*");
-							}
-						}
-						Serial.print("Event ");
-						Serial.print(ch + 1);
-						Serial.print(" Queueing... ");
-						Serial.println(evt[ch].sampleNum);
-						audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
-						evt[ch].lastSampleNum = evt[ch].sampleNum;
-						evt[ch].state = EVT_CONTINUOUS_WAIT;
-						break;
-
-					case EVT_CONTINUOUS_SAME:
-						Serial.print("Event ");
-						Serial.print(ch + 1);
-						Serial.print(" Re-Queueing... ");
-						Serial.println(evt[ch].sampleNum);
-						audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
-						evt[ch].state = EVT_CONTINUOUS_WAIT;
-						break;
-
-					case EVT_CONTINUOUS_WAIT:
-						if(enableInput[ch])
-						{
-							// Enable still active
-							if(!audioChannelHasQueued(ch))
-							{
-								// Queue empty
-								if(eventConfig[ch].shuffle)
-									evt[ch].state = EVT_CONTINUOUS_RANDOM;
-								else
-									evt[ch].state = EVT_CONTINUOUS_SAME;
-							}
-						}
-						else
-						{
-							// Enable not active
-							audioChannelClearQueue(ch);  // Remove anything queued so it doesn't play
-
-							evt[ch].lastSampleNum = UINT32_MAX;
-							if(eventConfig[ch].level)
-							{
-								audioChannelMute(ch);
-								evt[ch].state = EVT_CONTINUOUS_MUTE;
-							}
-							else
-							{
-								evt[ch].state = EVT_WAIT_FOR_END;
-							}
-						}
-						break;
-
-					case EVT_CONTINUOUS_MUTE:
-						audioChannelMute(ch);
-						if(audioChannelIsMuted(ch) || !audioChannelIsPlaying(ch))
-						{
-							audioChannelStop(ch);
-							evt[ch].state = EVT_WAIT_FOR_END;
-						}
-						break;
-
-					case EVT_BME_BEGIN:
-						audioChannelSetGainFull(ch);
-						printMemoryUsage();
-						Serial.print("Event ");
-						Serial.print(ch + 1);
-						Serial.println(": BME Mode");
-
-						// Queue begin file if one exists
-						if(eventConfig[ch].beginIndex >= 0)
-						{
-							audioChannelQueue(ch, eventSounds[ch][eventConfig[ch].beginIndex]);
-						}
-						evt[ch].state = EVT_BME_WAIT1;
-						break;
-
-					case EVT_BME_WAIT1:
-						if(!audioChannelHasQueued(ch))
-						{
-							if(!enableInput[ch])
-								evt[ch].state = EVT_BME_END;
-							else
-								evt[ch].state = EVT_BME_MIDDLE;
-						}
-						break;
-
-					case EVT_BME_MIDDLE:
-					{
-						int32_t middleIdx = pickBmeMiddleSound(eventSounds[ch], eventConfig[ch]);
-						if(middleIdx >= 0)
-						{
-							evt[ch].sampleNum = (uint32_t)middleIdx;
-							audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
-						}
-						evt[ch].state = EVT_BME_WAIT2;
-						break;
-					}
-
-					case EVT_BME_WAIT2:
-						if(!enableInput[ch])
-						{
-							evt[ch].state = EVT_BME_END;
-						}
-						else if(!audioChannelHasQueued(ch))
-						{
-							int32_t middleIdx = pickBmeMiddleSound(eventSounds[ch], eventConfig[ch]);
-							if(middleIdx >= 0)
-							{
-								evt[ch].sampleNum = (uint32_t)middleIdx;
-								audioChannelQueue(ch, eventSounds[ch][evt[ch].sampleNum]);
-							}
-						}
-						break;
-
-					case EVT_BME_END:
-						// Queue end file if it exists, overwriting any queued middle sound immediately
-						if(eventConfig[ch].endIndex >= 0)
-						{
-							audioChannelQueueOverwrite(ch, eventSounds[ch][eventConfig[ch].endIndex]);
-						}
-						else
-						{
-							audioChannelClearQueue(ch);
-						}
-						evt[ch].state = EVT_BME_WAIT3;
-						break;
-
-					case EVT_BME_WAIT3:
-						// Wait until the end sound has started playing (dequeued)
-						if(!audioChannelHasQueued(ch))
-						{
-							evt[ch].state = EVT_WAIT_FOR_END;
-						}
-						break;
+					updateEventChannel(ch, evt[ch], lib, inputs.enableInput[ch], inputs.risingInput[ch]);
 				}
 			}
 		}
 
-		gpio_set_level(AUX1, 1);  // AUX1 timing probe: SD detect check
-		if(1 == gpio_get_level(SDDET))
-		{
-			// Card removed
-			if(millis() - sdDetectTime >= 500)  //  Need 500ms of continuous removal
-			{
-				Serial.println("SD Card Removed");
-				restart = true;
-			}
-		}
-		else
-		{
-			sdDetectTime = millis();
-		}
-		gpio_set_level(AUX1, 0);
-
+		checkSdCardRemoved(&sdDetectTime);
 
 		if(restart)
 		{
 			restart = false;
 			Serial.print("\n*** Restarting ***\n\n");
-
 			audioTerminate();
-
-			for(i=0; i<ambientSounds.size(); i++)
-			{
-				delete ambientSounds[i];
-			}
-			
-			for(j=0; j<4; j++)
-			{
-				for(i=0; i<eventSounds[j].size(); i++)
-				{
-					delete eventSounds[j][i];
-				}
-			}
-
-			ambientSounds.clear();
-			eventSounds[0].clear();
-			eventSounds[1].clear();
-			eventSounds[2].clear();
-			eventSounds[3].clear();
-
+			cleanupSoundLibrary(lib);
 			sdUnmount();
-
-			break;	// Restart the loop() function
+			break;  // Restart the loop() function
 		}
-
 	}
-
 }

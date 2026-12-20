@@ -446,6 +446,15 @@ void audioProcessVolume(void)
 }
 
 
+static void resetAmbientCrossfade(void)
+{
+	ambTailPos = 0;
+	ambTailCount = 0;
+	ambXfadePos = 0;
+	ambXfadeLen = 0;
+}
+
+
 static bool anyChannelActiveOrQueued(void)
 {
 	bool active = false;
@@ -497,10 +506,7 @@ static bool serviceChannels(void)
 			}
 			if(AUDIO_CHANNEL_AMBIENT == ch)
 			{
-				ambTailPos = 0;
-				ambTailCount = 0;
-				ambXfadePos = 0;
-				ambXfadeLen = 0;
+				resetAmbientCrossfade();
 			}
 			taskENTER_CRITICAL(&mixerMux);
 			channels[ch].isPlaying = false;
@@ -510,10 +516,7 @@ static bool serviceChannels(void)
 		{
 			if(AUDIO_CHANNEL_AMBIENT == ch)
 			{
-				ambTailPos = 0;
-				ambTailCount = 0;
-				ambXfadePos = 0;
-				ambXfadeLen = 0;
+				resetAmbientCrossfade();
 			}
 			nextSound->open();
 			channels[ch].activeSound = nextSound;
@@ -545,10 +548,7 @@ static void closeAllChannels(void)
 		channels[ch].isPlaying = false;
 		taskEXIT_CRITICAL(&mixerMux);
 	}
-	ambTailPos = 0;
-	ambTailCount = 0;
-	ambXfadePos = 0;
-	ambXfadeLen = 0;
+	resetAmbientCrossfade();
 }
 
 
@@ -564,6 +564,152 @@ static inline uint16_t effectiveChannelGain(uint8_t ch)
 	// 100% = 0 dB, 70% = -6.2 dB, 50% = -12.0 dB, 25% = -24.1 dB, 10% = -40 dB
 	uint32_t scale = (uint32_t)lvl * (uint32_t)lvl;  // 0..10000
 	return (uint16_t)(((uint32_t)g * scale) / 10000UL);
+}
+
+
+// Handle end-of-file on an active channel: seamlessly switch to a queued sound
+// (rewinding in place if looping the same file) or close the channel cleanly.
+// Returns the first sample from the next sound, or 0 if the channel stopped.
+static int16_t handleChannelEof(uint8_t ch, Sound *snd, uint16_t *chGainSlot)
+{
+	Sound *nextSound = NULL;
+	taskENTER_CRITICAL(&mixerMux);
+	if(channels[ch].hasQueued && !channels[ch].stopRequested)
+	{
+		nextSound = channels[ch].queuedSound;
+		channels[ch].queuedSound = NULL;
+		channels[ch].hasQueued = false;
+	}
+	else
+	{
+		channels[ch].isPlaying = false;
+		channels[ch].stopRequested = false;
+	}
+	taskEXIT_CRITICAL(&mixerMux);
+
+	if(NULL == nextSound)
+	{
+		snd->close();
+		channels[ch].activeSound = NULL;
+		if(AUDIO_CHANNEL_AMBIENT == ch)
+		{
+			resetAmbientCrossfade();
+		}
+		return 0;
+	}
+
+	if(AUDIO_CHANNEL_AMBIENT == ch)
+	{
+		// Capture mirrored tail into ambXfadeBuf for click-free 5.8 ms ambient loop crossfade
+		uint16_t n = ambTailCount;
+		for(uint16_t k = 0; k < n; k++)
+		{
+			uint16_t idx = (ambTailPos - 1 - k) & XFADE_MASK;
+			ambXfadeBuf[k] = ambTailRing[idx];
+		}
+		ambXfadeLen = n;
+		ambXfadePos = 0;
+		ambTailPos = 0;
+		ambTailCount = 0;
+	}
+
+	if(nextSound == snd)
+	{
+		// Fast in-place rewind avoids slow SD close/open when looping same file
+		snd->rewind();
+	}
+	else
+	{
+		snd->close();
+		nextSound->open();
+		channels[ch].activeSound = nextSound;
+	}
+	*chGainSlot = effectiveChannelGain(ch);
+
+	int16_t sample = 0;
+	if(!channels[ch].activeSound->readSample(&sample))
+	{
+		channels[ch].activeSound->close();
+		channels[ch].activeSound = NULL;
+		if(AUDIO_CHANNEL_AMBIENT == ch)
+		{
+			resetAmbientCrossfade();
+		}
+		taskENTER_CRITICAL(&mixerMux);
+		channels[ch].isPlaying = false;
+		taskEXIT_CRITICAL(&mixerMux);
+		return 0;
+	}
+	return sample;
+}
+
+
+// Mix MIX_BLOCK_FRAMES samples across all active channels into outBuf and return peak magnitude.
+static int32_t mixAudioBlock(int32_t *outBuf, uint16_t curMasterVol, uint16_t chGain[AUDIO_MAX_CHANNELS])
+{
+	int32_t blockPeak = 0;
+
+	for(uint32_t f = 0; f < MIX_BLOCK_FRAMES; f++)
+	{
+		int32_t mixSum = 0;
+
+		for(uint8_t ch = 0; ch < AUDIO_MAX_CHANNELS; ch++)
+		{
+			Sound *snd = channels[ch].activeSound;
+			if(NULL == snd)
+				continue;
+
+			int16_t sample = 0;
+			if(!snd->readSample(&sample))
+			{
+				sample = handleChannelEof(ch, snd, &chGain[ch]);
+			}
+
+			if(AUDIO_CHANNEL_AMBIENT == ch)
+			{
+				// Apply micro-crossfade after seamless ambient loop/transition
+				if(ambXfadePos < ambXfadeLen)
+				{
+					uint16_t pos = ambXfadePos++;
+					uint16_t len = ambXfadeLen;
+					int32_t oldS = ambXfadeBuf[pos];
+					int32_t newS = sample;
+					sample = (int16_t)((oldS * (int32_t)(len - pos) + newS * (int32_t)pos) / (int32_t)len);
+				}
+
+				// Record active ambient output into tail ring for next loop
+				if(NULL != channels[ch].activeSound)
+				{
+					ambTailRing[ambTailPos] = sample;
+					ambTailPos = (ambTailPos + 1) & XFADE_MASK;
+					if(ambTailCount < XFADE_SAMPLES)
+					{
+						ambTailCount++;
+					}
+				}
+			}
+
+			uint16_t g = chGain[ch];
+			if(CHANNEL_GAIN_MAX == g)
+			{
+				mixSum += (int32_t)sample;
+			}
+			else if(g > 0)
+			{
+				mixSum += ((int32_t)sample * (int32_t)g) / CHANNEL_GAIN_MAX;
+			}
+		}
+
+		int32_t scaled = (int32_t)(((int64_t)mixSum * (int64_t)curMasterVol) / volumeLevels[VOL_STEP_NOM]);
+		outBuf[f] = scaled;
+		int32_t absVal = (scaled < 0) ? -scaled : scaled;
+		if(absVal > blockPeak)
+		{
+			blockPeak = absVal;
+		}
+	}
+
+	return blockPeak;
 }
 
 
@@ -638,140 +784,7 @@ static void audioPump(void *args)
 
 				gpio_set_level(AUX2, 1);  // AUX2 timing probe: mix/decode block
 				unsigned long blockStart = millis();
-				int32_t currPeak = 0;
-
-				for(uint32_t f = 0; f < MIX_BLOCK_FRAMES; f++)
-				{
-					int32_t mixSum = 0;
-
-					for(uint8_t ch = 0; ch < AUDIO_MAX_CHANNELS; ch++)
-					{
-						Sound *snd = channels[ch].activeSound;
-						if(NULL == snd)
-							continue;
-
-						int16_t sample = 0;
-						if(!snd->readSample(&sample))
-						{
-							// Current sound reached EOF; check for queued next sound (seamless loop/transition)
-							Sound *nextSound = NULL;
-							taskENTER_CRITICAL(&mixerMux);
-							if(channels[ch].hasQueued && !channels[ch].stopRequested)
-							{
-								nextSound = channels[ch].queuedSound;
-								channels[ch].queuedSound = NULL;
-								channels[ch].hasQueued = false;
-							}
-							else
-							{
-								channels[ch].isPlaying = false;
-								channels[ch].stopRequested = false;
-							}
-							taskEXIT_CRITICAL(&mixerMux);
-
-							if(NULL != nextSound)
-							{
-								if(AUDIO_CHANNEL_AMBIENT == ch)
-								{
-									// Capture mirrored tail into ambXfadeBuf for click-free 5.8 ms ambient loop crossfade
-									uint16_t n = ambTailCount;
-									for(uint16_t k = 0; k < n; k++)
-									{
-										uint16_t idx = (ambTailPos - 1 - k) & XFADE_MASK;
-										ambXfadeBuf[k] = ambTailRing[idx];
-									}
-									ambXfadeLen = n;
-									ambXfadePos = 0;
-									ambTailPos = 0;
-									ambTailCount = 0;
-								}
-
-								if(nextSound == snd)
-								{
-									// Fast in-place rewind avoids slow SD close/open when looping same file
-									snd->rewind();
-								}
-								else
-								{
-									snd->close();
-									nextSound->open();
-									channels[ch].activeSound = nextSound;
-								}
-								chGain[ch] = effectiveChannelGain(ch);
-
-								if(!channels[ch].activeSound->readSample(&sample))
-								{
-									channels[ch].activeSound->close();
-									channels[ch].activeSound = NULL;
-									if(AUDIO_CHANNEL_AMBIENT == ch)
-									{
-										ambXfadeLen = 0;
-										ambXfadePos = 0;
-									}
-									taskENTER_CRITICAL(&mixerMux);
-									channels[ch].isPlaying = false;
-									taskEXIT_CRITICAL(&mixerMux);
-									sample = 0;
-								}
-							}
-							else
-							{
-								snd->close();
-								channels[ch].activeSound = NULL;
-								if(AUDIO_CHANNEL_AMBIENT == ch)
-								{
-									ambTailPos = 0;
-									ambTailCount = 0;
-									ambXfadeLen = 0;
-									ambXfadePos = 0;
-								}
-								sample = 0;
-							}
-						}
-
-						if(AUDIO_CHANNEL_AMBIENT == ch)
-						{
-							// Apply micro-crossfade after seamless ambient loop/transition
-							if(ambXfadePos < ambXfadeLen)
-							{
-								uint16_t pos = ambXfadePos++;
-								uint16_t len = ambXfadeLen;
-								int32_t oldS = ambXfadeBuf[pos];
-								int32_t newS = sample;
-								sample = (int16_t)((oldS * (int32_t)(len - pos) + newS * (int32_t)pos) / (int32_t)len);
-							}
-
-							// Record active ambient output into tail ring for next loop
-							if(NULL != channels[ch].activeSound)
-							{
-								ambTailRing[ambTailPos] = sample;
-								ambTailPos = (ambTailPos + 1) & XFADE_MASK;
-								if(ambTailCount < XFADE_SAMPLES)
-								{
-									ambTailCount++;
-								}
-							}
-						}
-
-						uint16_t g = chGain[ch];
-						if(CHANNEL_GAIN_MAX == g)
-						{
-							mixSum += (int32_t)sample;
-						}
-						else if(g > 0)
-						{
-							mixSum += ((int32_t)sample * (int32_t)g) / CHANNEL_GAIN_MAX;
-						}
-					}
-
-					int32_t scaled = (int32_t)(((int64_t)mixSum * (int64_t)curMasterVol) / volumeLevels[VOL_STEP_NOM]);
-					currBuf[f] = scaled;
-					int32_t absVal = (scaled < 0) ? -scaled : scaled;
-					if(absVal > currPeak)
-					{
-						currPeak = absVal;
-					}
-				}
+				int32_t currPeak = mixAudioBlock(currBuf, curMasterVol, chGain);
 
 				unsigned long blockElapsed = millis() - blockStart;
 				if(blockElapsed > 150)
@@ -903,10 +916,7 @@ void audioInit(void)
 		// Preserve levelPct configured from config.txt before audioInit()
 	}
 
-	ambTailPos = 0;
-	ambTailCount = 0;
-	ambXfadePos = 0;
-	ambXfadeLen = 0;
+	resetAmbientCrossfade();
 
 	masterVolume = volumeLevels[audioVolumeStep];
 	killPlayer = false;
