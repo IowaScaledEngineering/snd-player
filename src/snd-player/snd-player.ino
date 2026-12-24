@@ -1,21 +1,35 @@
 /*************************************************************************
 Title:    Sound Player
 Authors:  Michael Petersen <railfan@drgw.net>
+          Nathan D. Holmes <maverick@drgw.net>
 File:     snd-player.ino
-License:  GNU General Public License v3
+License:  GNU General Public License v3 (with Helix MP3 linking exception)
 
 LICENSE:
-    Copyright (C) 2025 Michael Petersen
+    Copyright (C) 2025-2026 Michael Petersen, Nathan D. Holmes
 
     This program is free software; you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
-    the Free Software Foundation; either version 2 of the License, or
-    any later version.
+    the Free Software Foundation; either version 3 of the License, or
+    (at your option) any later version.
 
     This program is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
+
+    Additional permission under GNU GPL version 3 section 7:
+    If you modify this Program, or any covered work, by linking or
+    combining it with the RealNetworks Helix DNA fixed-point MP3 decoder
+    (libhelix-mp3, including as packaged via chmorgan/esp-libhelix-mp3 in
+    Arduino-ESP32) (or a modified version of that library), containing
+    parts covered by the terms of the RealNetworks Public Source License
+    Version 1.0 (RPSL 1.0) or RealNetworks Community Source License
+    Version 1.0 (RCSL 1.0), the licensors of this Program grant you
+    additional permission to convey the resulting work. Corresponding
+    Source for a non-source form of such a combination shall include the
+    source code for the parts of libhelix-mp3 used as well as that of the
+    covered work. See THIRD_PARTY_LICENSES.md for full attributions.
 
 *************************************************************************/
 
@@ -23,6 +37,7 @@ LICENSE:
 #include <Preferences.h>
 #include <vector>
 #include <strings.h>
+#include <errno.h>
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
 #include "esp_task_wdt.h"
@@ -35,6 +50,9 @@ LICENSE:
 
 // 3 sec watchdog 
 #define TWDT_TIMEOUT_MS    3000
+
+// Maximum seconds for random trigger intervals (keeps ms * 1000 + 1 <= INT32_MAX and rollover-safe)
+#define RANDOM_TRIGGER_MAX_SECS  2000000UL
 
 // Bit positions for inputs
 #define VOL_UP_BUTTON   0x01
@@ -66,6 +84,14 @@ struct EventConfig {
 	bool level;
 	int32_t beginIndex;
 	int32_t endIndex;
+};
+
+struct EventRandomConfig {
+	bool enabled;
+	uint32_t minSecs;
+	uint32_t maxSecs;
+	uint32_t holdMinSecs;
+	uint32_t holdMaxSecs;
 };
 
 struct AudioFileInfo {
@@ -104,6 +130,24 @@ typedef enum
 	EVT_BME_WAIT3,
 } EventState;
 
+typedef enum
+{
+	RND_IDLE,
+	RND_WAITING,
+	RND_HOLDING,
+	RND_PLAYING,
+} RandomTriggerState;
+
+struct EventRandomRuntime
+{
+	RandomTriggerState state;
+	bool active;
+	unsigned long timerStartMs;
+	uint32_t waitDurationMs;
+	unsigned long holdStartMs;
+	uint32_t holdDurationMs;
+};
+
 struct EventRuntime
 {
 	EventState state;
@@ -127,6 +171,7 @@ struct SoundLibrary
 	EventConfig ambientConfig;  // not used, kept for symmetry with scanSoundDirectory()
 	EventConfig eventConfig[4];
 	uint32_t eventOffDelayDecisecs[4];
+	EventRandomConfig eventRandom[4];
 	bool hasAmbient;
 	bool hasEvents;
 };
@@ -138,6 +183,7 @@ struct InputRuntime
 	uint8_t oldButtonsPressed;
 	unsigned long pressTime;
 	uint32_t blinkCount;
+	bool physEnable[4];
 	bool enableInput[4];
 	bool oldEnableInput[4];
 	bool risingInput[4];
@@ -726,6 +772,111 @@ static int32_t pickBmeMiddleSound(const std::vector<Sound *> &sounds, const Even
 }
 
 
+static bool parseUint32Seconds(const char **p, uint32_t *outVal)
+{
+	const char *s = *p;
+	while(*s && isspace((unsigned char)*s))
+		s++;
+	if(!isdigit((unsigned char)*s))
+		return false;
+
+	errno = 0;
+	char *endPtr = NULL;
+	unsigned long val = strtoul(s, &endPtr, 10);
+	if(endPtr == s)
+		return false;
+	if((ERANGE == errno) || (val > RANDOM_TRIGGER_MAX_SECS))
+		val = RANDOM_TRIGGER_MAX_SECS;
+
+	while(*endPtr && isspace((unsigned char)*endPtr))
+		endPtr++;
+
+	*outVal = (uint32_t)val;
+	*p = endPtr;
+	return true;
+}
+
+
+// Parses: <min>,<max>[,<hold>[,<holdMax>]] (all values in whole seconds)
+static bool parseEventRandomConfig(const char *valueStr, EventRandomConfig &cfg)
+{
+	uint32_t vals[4] = {0, 0, 0, 0};
+	uint8_t count = 0;
+	const char *p = valueStr;
+
+	while(count < 4)
+	{
+		if(!parseUint32Seconds(&p, &vals[count]))
+			return false;
+		count++;
+
+		if('\0' == *p)
+			break;
+		if(',' != *p)
+			return false;
+		p++;
+		if(4 == count)
+			return false;  // Trailing comma or extra values
+	}
+
+	if(count < 2)
+		return false;
+
+	uint32_t minSecs = vals[0];
+	uint32_t maxSecs = vals[1];
+	if(minSecs > maxSecs)
+	{
+		uint32_t tmp = minSecs;
+		minSecs = maxSecs;
+		maxSecs = tmp;
+	}
+
+	if(0 == maxSecs)
+	{
+		cfg = {false, 0, 0, 0, 0};
+		return true;
+	}
+
+	uint32_t holdMinSecs = 0;
+	uint32_t holdMaxSecs = 0;
+	if(3 == count)
+	{
+		holdMinSecs = vals[2];
+		holdMaxSecs = vals[2];
+	}
+	else if(4 == count)
+	{
+		holdMinSecs = vals[2];
+		holdMaxSecs = vals[3];
+		if(holdMinSecs > holdMaxSecs)
+		{
+			uint32_t tmp = holdMinSecs;
+			holdMinSecs = holdMaxSecs;
+			holdMaxSecs = tmp;
+		}
+	}
+
+	cfg.enabled = true;
+	cfg.minSecs = minSecs;
+	cfg.maxSecs = maxSecs;
+	cfg.holdMinSecs = holdMinSecs;
+	cfg.holdMaxSecs = holdMaxSecs;
+	return true;
+}
+
+
+static uint32_t pickRandomDurationMs(uint32_t minSecs, uint32_t maxSecs)
+{
+	uint32_t minMs = minSecs * 1000UL;
+	uint32_t maxMs = maxSecs * 1000UL;
+	if(maxMs > minMs)
+	{
+		return (uint32_t)random((long)minMs, (long)maxMs + 1L);
+	}
+	return minMs;
+}
+
+
 static void initSoundLibrary(SoundLibrary &lib)
 {
 	lib.hasAmbient = false;
@@ -735,6 +886,7 @@ static void initSoundLibrary(SoundLibrary &lib)
 	{
 		lib.eventConfig[i] = {MODE_ONESHOT, false, false, -1, -1};
 		lib.eventOffDelayDecisecs[i] = 0;
+		lib.eventRandom[i] = {false, 0, 0, 0, 0};
 	}
 }
 
@@ -826,6 +978,38 @@ static void loadConfigFile(SoundLibrary &lib)
 		{
 			int val = atoi(valueStr);
 			lib.eventOffDelayDecisecs[3] = (val > 0) ? (uint32_t)val : 0;
+		}
+		else if(0 == strcasecmp(keyStr, "event1SelfTrigger"))
+		{
+			if(!parseEventRandomConfig(valueStr, lib.eventRandom[0]))
+			{
+				Serial.print("! Invalid event1SelfTrigger: ");
+				Serial.println(valueStr);
+			}
+		}
+		else if(0 == strcasecmp(keyStr, "event2SelfTrigger"))
+		{
+			if(!parseEventRandomConfig(valueStr, lib.eventRandom[1]))
+			{
+				Serial.print("! Invalid event2SelfTrigger: ");
+				Serial.println(valueStr);
+			}
+		}
+		else if(0 == strcasecmp(keyStr, "event3SelfTrigger"))
+		{
+			if(!parseEventRandomConfig(valueStr, lib.eventRandom[2]))
+			{
+				Serial.print("! Invalid event3SelfTrigger: ");
+				Serial.println(valueStr);
+			}
+		}
+		else if(0 == strcasecmp(keyStr, "event4SelfTrigger"))
+		{
+			if(!parseEventRandomConfig(valueStr, lib.eventRandom[3]))
+			{
+				Serial.print("! Invalid event4SelfTrigger: ");
+				Serial.println(valueStr);
+			}
 		}
 	}
 
@@ -971,7 +1155,30 @@ static void printStartupSummary(const SoundLibrary &lib)
 		Serial.print(audioChannelGetLevel(i));
 		Serial.print("%, Off Delay: ");
 		Serial.print(lib.eventOffDelayDecisecs[i]/10.0, 1);
-		Serial.println("s");
+		Serial.print("s, Self Trigger: ");
+		if(lib.eventRandom[i].enabled)
+		{
+			Serial.print(lib.eventRandom[i].minSecs);
+			Serial.print("-");
+			Serial.print(lib.eventRandom[i].maxSecs);
+			Serial.print("s");
+			if(lib.eventRandom[i].holdMaxSecs > 0)
+			{
+				Serial.print(" (Hold ");
+				Serial.print(lib.eventRandom[i].holdMinSecs);
+				if(lib.eventRandom[i].holdMaxSecs != lib.eventRandom[i].holdMinSecs)
+				{
+					Serial.print("-");
+					Serial.print(lib.eventRandom[i].holdMaxSecs);
+				}
+				Serial.print("s)");
+			}
+			Serial.println("");
+		}
+		else
+		{
+			Serial.println("Off");
+		}
 	}
 
 	Serial.println("");
@@ -1116,7 +1323,104 @@ static void handleSerialCommands(void)
 }
 
 
-static void updateEnableInputs(InputRuntime &in, const SoundLibrary &lib)
+static void scheduleNextRandomTrigger(uint8_t ch, EventRandomRuntime &rnd, const EventRandomConfig &cfg, unsigned long nowMs)
+{
+	rnd.waitDurationMs = pickRandomDurationMs(cfg.minSecs, cfg.maxSecs);
+	rnd.timerStartMs = nowMs;
+	rnd.active = false;
+	rnd.state = RND_WAITING;
+
+	Serial.print("Event ");
+	Serial.print(ch + 1);
+	Serial.print(" Self Trigger: next in ");
+	Serial.print(rnd.waitDurationMs / 1000.0, 1);
+	Serial.println("s");
+}
+
+
+static void updateRandomTriggers(EventRandomRuntime rnd[4], const EventRuntime evt[4], const InputRuntime &in, const SoundLibrary &lib)
+{
+	static const uint8_t enableMasks[4] = {EN1_INPUT, EN2_INPUT, EN3_INPUT, EN4_INPUT};
+	unsigned long nowMs = millis();
+
+	for(uint8_t ch = 0; ch < 4; ch++)
+	{
+		const EventRandomConfig &cfg = lib.eventRandom[ch];
+		if(!cfg.enabled || (0 == lib.eventSounds[ch].size()))
+		{
+			rnd[ch].active = false;
+			continue;
+		}
+
+		bool physRawActive = (0 != (in.buttonsPressed & enableMasks[ch]));
+		bool channelBusy = (EVT_IDLE != evt[ch].state) || in.physEnable[ch] || physRawActive;
+
+		switch(rnd[ch].state)
+		{
+			case RND_IDLE:
+				if(channelBusy)
+				{
+					rnd[ch].active = false;
+					rnd[ch].state = RND_PLAYING;
+				}
+				else
+				{
+					scheduleNextRandomTrigger(ch, rnd[ch], cfg, nowMs);
+				}
+				break;
+
+			case RND_WAITING:
+				if(channelBusy)
+				{
+					// Physical trigger or active playback takes over; reschedule after returning to idle
+					rnd[ch].active = false;
+					rnd[ch].state = RND_PLAYING;
+				}
+				else if(nowMs - rnd[ch].timerStartMs >= rnd[ch].waitDurationMs)
+				{
+					rnd[ch].holdDurationMs = (cfg.holdMaxSecs > 0)
+					                         ? pickRandomDurationMs(cfg.holdMinSecs, cfg.holdMaxSecs)
+					                         : 0;
+					rnd[ch].holdStartMs = nowMs;
+					rnd[ch].active = true;
+					rnd[ch].state = RND_HOLDING;
+
+					Serial.print("Event ");
+					Serial.print(ch + 1);
+					if(rnd[ch].holdDurationMs > 0)
+					{
+						Serial.print(" Self Trigger: active (hold ");
+						Serial.print(rnd[ch].holdDurationMs / 1000.0, 1);
+						Serial.println("s)");
+					}
+					else
+					{
+						Serial.println(" Self Trigger: active");
+					}
+				}
+				break;
+
+			case RND_HOLDING:
+				if((0 == rnd[ch].holdDurationMs) || (nowMs - rnd[ch].holdStartMs >= rnd[ch].holdDurationMs))
+				{
+					rnd[ch].active = false;
+					rnd[ch].state = RND_PLAYING;
+				}
+				break;
+
+			case RND_PLAYING:
+				rnd[ch].active = false;
+				if(!channelBusy)
+				{
+					scheduleNextRandomTrigger(ch, rnd[ch], cfg, nowMs);
+				}
+				break;
+		}
+	}
+}
+
+
+static void updateEnableInputs(InputRuntime &in, const SoundLibrary &lib, const EventRandomRuntime rnd[4])
 {
 	static const uint8_t enableMasks[4] = {EN1_INPUT, EN2_INPUT, EN3_INPUT, EN4_INPUT};
 	unsigned long nowMs = millis();
@@ -1127,21 +1431,22 @@ static void updateEnableInputs(InputRuntime &in, const SoundLibrary &lib)
 		bool rawActive = (0 != (in.buttonsPressed & enableMasks[i]));
 		if(rawActive)
 		{
-			in.enableInput[i] = true;
+			in.physEnable[i] = true;
 			in.lastInputActiveTime[i] = nowMs;
 		}
-		else if(in.enableInput[i] && (lib.eventOffDelayDecisecs[i] > 0))
+		else if(in.physEnable[i] && (lib.eventOffDelayDecisecs[i] > 0))
 		{
 			if(nowMs - in.lastInputActiveTime[i] >= (100UL * lib.eventOffDelayDecisecs[i]))
 			{
-				in.enableInput[i] = false;
+				in.physEnable[i] = false;
 			}
 		}
 		else
 		{
-			in.enableInput[i] = false;
+			in.physEnable[i] = false;
 		}
 
+		in.enableInput[i] = in.physEnable[i] || rnd[i].active;
 		in.risingInput[i] = in.enableInput[i] && !in.oldEnableInput[i];
 		in.oldEnableInput[i] = in.enableInput[i];
 		if(in.enableInput[i])
@@ -1459,9 +1764,11 @@ void loop()
 
 	AmbientRuntime ambient = {AMB_INIT, UINT32_MAX, 0, 0, 0};
 	EventRuntime evt[4];
+	EventRandomRuntime rnd[4];
 	for(uint8_t i = 0; i < 4; i++)
 	{
 		evt[i] = {EVT_IDLE, 0, UINT32_MAX};
+		rnd[i] = {RND_IDLE, false, 0, 0, 0, 0};
 	}
 
 	InputRuntime inputs = {};
@@ -1539,7 +1846,8 @@ void loop()
 
 		updateVolumeControls(inputs);
 		handleSerialCommands();
-		updateEnableInputs(inputs, lib);
+		updateRandomTriggers(rnd, evt, inputs, lib);
+		updateEnableInputs(inputs, lib, rnd);
 
 		if(lib.hasAmbient)
 		{
