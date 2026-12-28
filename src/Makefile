@@ -22,7 +22,7 @@ PORT       ?= /dev/ttyACM0
 ARDUINO     = arduino-cli
 BUILD_DIR   = ./build
 RELEASE_DIR = ./release
-RELEASE_BIN = $(RELEASE_DIR)/$(BASE_NAME).$(REV)-$(GITREV).bin
+RELEASE_BIN = $(RELEASE_DIR)/$(BASE_NAME)-$(REV)-$(GITREV).bin
 
 COMPILE     = $(ARDUINO) compile -b $(BOARD) --build-path $(BUILD_DIR) $(OPTIONS) $(BASE_NAME) --warnings all
 
