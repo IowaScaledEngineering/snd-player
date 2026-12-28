@@ -12,7 +12,7 @@ GITREV := $(shell git rev-parse --short=6 HEAD)
 REV    := $(shell ./git-revision.sh)
 
 BOARD     = esp32:esp32:esp32s2:CDCOnBoot=cdc,UploadMode=cdc,PSRAM=enabled
-OPTIONS   = --build-property upload.maximum_size=4063232 --build-property compiler.cpp.extra_flags='-DGIT_REV=0x$(GITREV)L -DVERSION_STRING="$(REV)"' --build-property compiler.optimization_flags=-O2
+OPTIONS   = --build-property upload.maximum_size=4063232 --build-property compiler.cpp.extra_flags='-DGIT_REV=0x$(GITREV)L -DVERSION_STRING="$(REV)" -DWRAP_TINYUSB_STRING_DESC' --build-property compiler.c.elf.extra_flags='-Wl,--wrap=tinyusb_add_string_descriptor' --build-property compiler.optimization_flags=-O2
 PORT      = /dev/ttyACM0
 
 ARDUINO   = arduino-cli

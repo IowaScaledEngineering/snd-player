@@ -287,6 +287,18 @@ void printMemoryUsage(void)
 }
 
 
+#ifdef WRAP_TINYUSB_STRING_DESC
+extern "C" uint8_t __real_tinyusb_add_string_descriptor(const char *str);
+extern "C" uint8_t __wrap_tinyusb_add_string_descriptor(const char *str)
+{
+	if((NULL != str) && (0 == strcmp(str, "TinyUSB CDC")))
+	{
+		return __real_tinyusb_add_string_descriptor(USB_PRODUCT);
+	}
+	return __real_tinyusb_add_string_descriptor(str);
+}
+#endif
+
 hw_timer_t * timer = NULL;
 volatile bool timerTick = false;
 
