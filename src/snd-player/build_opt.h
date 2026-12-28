@@ -1,0 +1,3 @@
+-DUSB_MANUFACTURER="\"Iowa Scaled Engineering\""
+-DUSB_PRODUCT="\"SoundBytes Custom\""
+-DUSB_SERIAL="\"__MAC__\""
