@@ -81,15 +81,12 @@ upload:
 
 # Fresh board upload: Flashes bootloader, partition table, boot app, and sketch
 upload-fresh:
-	$(ESP_TOUCH_RESET)
+#	$(ESP_TOUCH_RESET)
 	esptool --chip esp32s2 --port $(PORT) --baud 921600 --before default-reset --after hard-reset write-flash \
 		0x1000 $(BUILD_DIR)/$(BASE_NAME).ino.bootloader.bin \
 		0x8000 $(BUILD_DIR)/$(BASE_NAME).ino.partitions.bin \
 		0xe000 $(BUILD_DIR)/boot_app0.bin \
 		0x10000 $(BUILD_DIR)/$(BASE_NAME).ino.bin
-
-release: check-version
-	esptool --chip esp32s2 merge-bin -o releases/$(BASE_NAME)-$(REV)-$(GITREV).bin --flash-mode keep --flash-freq keep --flash-size keep --format hex 0x1000 $(BUILD_DIR)/$(BASE_NAME).ino.bootloader.bin 0x8000 $(BUILD_DIR)/$(BASE_NAME).ino.partitions.bin 0xe000 $(BUILD_DIR)/boot_app0.bin 0x10000 $(BUILD_DIR)/$(BASE_NAME).ino.bin
 
 flash:
 	$(ESP_TOUCH_RESET)
@@ -107,8 +104,6 @@ release-build: check-version check-clean
 	mkdir -p $(RELEASE_DIR)
 	cp $(BUILD_DIR)/$(BASE_NAME).ino.merged.bin $(RELEASE_BIN)
 	@echo "Release binary created: $(RELEASE_BIN) (version $(REV), git $(GITREV))"
-
-release: release-build
 
 terminal:
 	miniterm.py $(PORT) 115200
